@@ -1,0 +1,12 @@
+{
+  "codex-subagent-auto-update": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python skills/codex-subagent/scripts/codex_agent.py update --hook || python3 skills/codex-subagent/scripts/codex_agent.py update --hook",
+        "timeout": 15
+      }
+    ]
+  }
+}

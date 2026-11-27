@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "files_changed",
+    "commands_run",
+    "verification",
+    "questions_for_coordinator",
+    "suggested_next_step"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["done", "needs_guidance", "blocked"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "files_changed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "commands_run": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verification": {
+      "type": "string"
+    },
+    "questions_for_coordinator": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "suggested_next_step": {
+      "type": "string"
+    }
+  }
+}
