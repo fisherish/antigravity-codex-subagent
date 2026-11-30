@@ -11,6 +11,7 @@ Backend architecture:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import ctypes
 from ctypes import wintypes
@@ -42,6 +43,12 @@ SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schemas"
 REPORT_SCHEMA_PATH = SCHEMA_DIR / "report.schema.json"
 REVIEW_SCHEMA_PATH = SCHEMA_DIR / "review_report.schema.json"
 DEFAULT_UPDATE_COOLDOWN_HOURS = 12.0
+DEFAULT_AUTO_UPDATE_MODE = "off"
+DEFAULT_COMPACT_GATE_ENABLED = True
+DEFAULT_COMPACT_GATE_SECONDS = 180.0
+DEFAULT_COMPACT_GATE_TOKENS = 200_000
+DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS = 60.0
+DEFAULT_BATCH_MAX_PARALLEL = 4
 
 DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_EFFORT = "medium"
@@ -2506,7 +2513,7 @@ def execute_codex_turn(
     run_record["child_liveness_status"] = child_status
     run_record["child_liveness_error"] = child_liveness_err
 
-    return _finalize_run(
+    final_record = _finalize_run(
         state_dir=state_dir,
         run_path=run_path,
         run_record=run_record,
@@ -2517,6 +2524,20 @@ def execute_codex_turn(
         controller_error=controller_error,
         child_still_alive=child_not_confirmed_dead,
     )
+    if os.environ.get("CODEX_SUBAGENT_IN_BATCH") != "1":
+        with contextlib.suppress(Exception):
+            _record_compact_gate_completion(
+                state_dir,
+                runs=[
+                    {
+                        "run_id": final_record.get("run_id"),
+                        "agent_name": final_record.get("agent_name"),
+                        "action": final_record.get("kind") or schema_kind,
+                        "state": final_record.get("state"),
+                    }
+                ],
+            )
+    return final_record
 
 
 # ---------------------------------------------------------------------------
@@ -6273,12 +6294,12 @@ def _update_lock(state_dir: Path, timeout_s: float = 5.0):
 
 
 def _parse_auto_update_mode() -> str:
-    raw = (os.environ.get("CODEX_SUBAGENT_AUTO_UPDATE") or "auto").strip().lower()
-    if raw in ("0", "false", "off", "no", "disabled", "disable"):
-        return "off"
+    raw = (os.environ.get("CODEX_SUBAGENT_AUTO_UPDATE") or DEFAULT_AUTO_UPDATE_MODE).strip().lower()
+    if raw in ("auto", "1", "true", "on", "yes", "enabled", "enable"):
+        return "auto"
     if raw in ("check", "check-only", "notify", "notify-only"):
         return "check"
-    return "auto"
+    return "off"
 
 
 def _resolve_cooldown_hours(explicit: float | None) -> float:
@@ -6592,6 +6613,665 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Multi-Subagent Unified Batch Orchestrator (`batch`)
+# ---------------------------------------------------------------------------
+
+VALID_BATCH_ACTIONS = ("spawn", "send", "fork", "review")
+
+
+def _build_batch_child_cmd(
+    job: dict[str, Any],
+    *,
+    state_dir_override: str | None,
+) -> tuple[list[str], str | None, str]:
+    action = str(job.get("action") or "spawn").strip().lower()
+    if action not in VALID_BATCH_ACTIONS:
+        raise ValueError(f"unsupported batch job action: {action!r}")
+
+    cmd: list[str] = [sys.executable, str(Path(__file__).resolve())]
+    if state_dir_override:
+        cmd.extend(["--state-dir", state_dir_override])
+    cmd.append(action)
+
+    prompt_text: str | None = None
+    label = ""
+
+    if action == "spawn":
+        name = str(job.get("name") or "").strip()
+        cwd = str(job.get("cwd") or "").strip()
+        if not name or not cwd:
+            raise ValueError("batch spawn job requires 'name' and 'cwd'")
+        label = name
+        cmd.extend(["--name", name, "--cwd", cwd])
+        if job.get("role"):
+            cmd.extend(["--role", str(job["role"])])
+        if job.get("model"):
+            cmd.extend(["--model", str(job["model"])])
+        if job.get("effort"):
+            cmd.extend(["--effort", str(job["effort"])])
+        if job.get("sandbox"):
+            cmd.extend(["--sandbox", str(job["sandbox"])])
+        if job.get("windows_sandbox"):
+            cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
+        if job.get("worktree"):
+            cmd.append("--worktree")
+        if job.get("worktree_dir"):
+            cmd.extend(["--worktree-dir", str(job["worktree_dir"])])
+        if job.get("skip_git_check"):
+            cmd.append("--skip-git-check")
+        if job.get("search"):
+            cmd.append("--search")
+        for ad in job.get("add_dirs") or []:
+            cmd.extend(["--add-dir", str(ad)])
+        for img in job.get("images") or []:
+            cmd.extend(["--image", str(img)])
+        for cfg in job.get("extra_config") or []:
+            cmd.extend(["--extra-config", str(cfg)])
+        if job.get("use_user_config"):
+            cmd.append("--use-user-config")
+        if job.get("timeout") is not None:
+            cmd.extend(["--timeout", str(int(job["timeout"]))])
+        if job.get("with_diff"):
+            cmd.append("--with-diff")
+        if job.get("diff_max_chars") is not None:
+            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
+        if job.get("oneshot"):
+            cmd.append("--oneshot")
+        if job.get("prompt_file"):
+            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+        else:
+            prompt_text = str(job.get("prompt") or "")
+            if not prompt_text.strip():
+                raise ValueError(f"batch spawn job {name!r} requires 'prompt' or 'prompt_file'")
+            cmd.extend(["--prompt", "-"])
+
+    elif action == "send":
+        name = str(job.get("name") or "").strip()
+        if not name:
+            raise ValueError("batch send job requires 'name'")
+        label = name
+        cmd.append(name)
+        if job.get("model"):
+            cmd.extend(["--model", str(job["model"])])
+        if job.get("effort"):
+            cmd.extend(["--effort", str(job["effort"])])
+        if job.get("skip_git_check"):
+            cmd.append("--skip-git-check")
+        for img in job.get("images") or []:
+            cmd.extend(["--image", str(img)])
+        for cfg in job.get("extra_config") or []:
+            cmd.extend(["--extra-config", str(cfg)])
+        if job.get("use_user_config"):
+            cmd.append("--use-user-config")
+        if job.get("windows_sandbox"):
+            cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
+        if job.get("timeout") is not None:
+            cmd.extend(["--timeout", str(int(job["timeout"]))])
+        if job.get("with_diff"):
+            cmd.append("--with-diff")
+        if job.get("diff_max_chars") is not None:
+            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
+        if job.get("reclaim_orphan"):
+            cmd.append("--reclaim-orphan")
+        if job.get("prompt_file"):
+            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+        else:
+            prompt_text = str(job.get("prompt") or "")
+            if not prompt_text.strip():
+                raise ValueError(f"batch send job {name!r} requires 'prompt' or 'prompt_file'")
+            cmd.extend(["--prompt", "-"])
+
+    elif action == "fork":
+        source_name = str(job.get("source_name") or job.get("name") or "").strip()
+        new_name = str(job.get("new_name") or "").strip()
+        if not source_name or not new_name:
+            raise ValueError("batch fork job requires 'source_name' (or 'name') and 'new_name'")
+        label = new_name
+        cmd.extend([source_name, "--new-name", new_name])
+        if job.get("role"):
+            cmd.extend(["--role", str(job["role"])])
+        if job.get("cwd"):
+            cmd.extend(["--cwd", str(job["cwd"])])
+        if job.get("worktree"):
+            cmd.append("--worktree")
+        if job.get("worktree_dir"):
+            cmd.extend(["--worktree-dir", str(job["worktree_dir"])])
+        if job.get("model"):
+            cmd.extend(["--model", str(job["model"])])
+        if job.get("effort"):
+            cmd.extend(["--effort", str(job["effort"])])
+        if job.get("sandbox"):
+            cmd.extend(["--sandbox", str(job["sandbox"])])
+        if job.get("windows_sandbox"):
+            cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
+        if job.get("skip_git_check"):
+            cmd.append("--skip-git-check")
+        for img in job.get("images") or []:
+            cmd.extend(["--image", str(img)])
+        for cfg in job.get("extra_config") or []:
+            cmd.extend(["--extra-config", str(cfg)])
+        if job.get("use_user_config"):
+            cmd.append("--use-user-config")
+        if job.get("timeout") is not None:
+            cmd.extend(["--timeout", str(int(job["timeout"]))])
+        if job.get("with_diff"):
+            cmd.append("--with-diff")
+        if job.get("diff_max_chars") is not None:
+            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
+        if job.get("prompt_file"):
+            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+        else:
+            prompt_text = str(job.get("prompt") or "")
+            if not prompt_text.strip():
+                raise ValueError(f"batch fork job {new_name!r} requires 'prompt' or 'prompt_file'")
+            cmd.extend(["--prompt", "-"])
+
+    elif action == "review":
+        cwd = str(job.get("cwd") or "").strip()
+        if not cwd:
+            raise ValueError("batch review job requires 'cwd'")
+        label = str(job.get("name") or f"review:{Path(cwd).name}")
+        cmd.extend(["--cwd", cwd])
+        if job.get("mode"):
+            cmd.extend(["--mode", str(job["mode"])])
+        if job.get("uncommitted"):
+            cmd.append("--uncommitted")
+        if job.get("base"):
+            cmd.extend(["--base", str(job["base"])])
+        if job.get("commit"):
+            cmd.extend(["--commit", str(job["commit"])])
+        if job.get("focus"):
+            cmd.extend(["--focus", str(job["focus"])])
+        if job.get("model"):
+            cmd.extend(["--model", str(job["model"])])
+        if job.get("effort"):
+            cmd.extend(["--effort", str(job["effort"])])
+        if job.get("skip_git_check"):
+            cmd.append("--skip-git-check")
+        for cfg in job.get("extra_config") or []:
+            cmd.extend(["--extra-config", str(cfg)])
+        if job.get("use_user_config"):
+            cmd.append("--use-user-config")
+        if job.get("windows_sandbox"):
+            cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
+        if job.get("timeout") is not None:
+            cmd.extend(["--timeout", str(int(job["timeout"]))])
+
+    return cmd, prompt_text, label
+
+
+def _parse_child_cli_output(stdout_text: str) -> tuple[str | None, Any]:
+    run_id: str | None = None
+    body_lines: list[str] = []
+    for ln in stdout_text.splitlines():
+        if run_id is None and ln.startswith("RUN_ID="):
+            run_id = ln.split("=", 1)[1].strip() or None
+            continue
+        body_lines.append(ln)
+    body = "\n".join(body_lines).strip()
+    if not body:
+        return run_id, None
+    try:
+        parsed = json.loads(body)
+        if run_id is None and isinstance(parsed, dict) and parsed.get("run_id"):
+            run_id = str(parsed["run_id"])
+        return run_id, parsed
+    except Exception:
+        return run_id, body
+
+
+def _run_batch_job(
+    index: int,
+    job: dict[str, Any],
+    *,
+    state_dir_override: str | None,
+) -> dict[str, Any]:
+    action = str(job.get("action") or "spawn").strip().lower()
+    t0 = time.monotonic()
+    cmd, prompt_text, label = _build_batch_child_cmd(job, state_dir_override=state_dir_override)
+    env = dict(os.environ)
+    env["CODEX_SUBAGENT_IN_BATCH"] = "1"
+    env.setdefault("PYTHONUTF8", "1")
+    cp = subprocess.run(
+        cmd,
+        input=prompt_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    elapsed = round(time.monotonic() - t0, 3)
+    run_id, parsed = _parse_child_cli_output(cp.stdout or "")
+    entry: dict[str, Any] = {
+        "index": index,
+        "action": action,
+        "name": label,
+        "exit_code": int(cp.returncode),
+        "ok": cp.returncode == 0,
+        "run_id": run_id,
+        "elapsed_seconds": elapsed,
+        "result": parsed,
+    }
+    if cp.returncode != 0 and (cp.stderr or "").strip():
+        entry["stderr"] = (cp.stderr or "").strip()[-1000:]
+    return entry
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    spec_arg = args.spec
+    if spec_arg == "-":
+        raw_spec = sys.stdin.read()
+    else:
+        spec_path = Path(spec_arg)
+        if not spec_path.is_file():
+            print(json.dumps({"error": "batch_spec_not_found", "path": str(spec_path)}, ensure_ascii=False))
+            return 2
+        raw_spec = spec_path.read_text(encoding="utf-8")
+
+    try:
+        loaded = json.loads(raw_spec)
+    except Exception as exc:
+        print(json.dumps({"error": "invalid_batch_spec_json", "detail": str(exc)}, ensure_ascii=False))
+        return 2
+
+    if isinstance(loaded, dict):
+        jobs = loaded.get("jobs")
+    elif isinstance(loaded, list):
+        jobs = loaded
+    else:
+        jobs = None
+
+    if not isinstance(jobs, list) or not jobs or not all(isinstance(j, dict) for j in jobs):
+        print(
+            json.dumps(
+                {"error": "invalid_batch_jobs", "detail": "Batch spec must be a non-empty JSON list or {'jobs': [...]}"},
+                ensure_ascii=False,
+            )
+        )
+        return 2
+
+    max_parallel = int(args.max_parallel)
+    if max_parallel < 1:
+        print(json.dumps({"error": "invalid_max_parallel", "detail": "--max-parallel must be >= 1"}, ensure_ascii=False))
+        return 2
+
+    # Validate every job upfront before launching any Codex subprocess.
+    seen_targets: set[str] = set()
+    for idx, job in enumerate(jobs):
+        try:
+            _, _, label = _build_batch_child_cmd(job, state_dir_override=args.state_dir)
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"error": "invalid_batch_job", "index": idx, "detail": str(exc)},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        action = str(job.get("action") or "spawn").strip().lower()
+        if action in ("spawn", "send", "fork"):
+            key = canonical_agent_key(label)
+            if key in seen_targets:
+                print(
+                    json.dumps(
+                        {
+                            "error": "duplicate_batch_agent_name",
+                            "index": idx,
+                            "name": label,
+                            "detail": "Multiple jobs in the same batch cannot target the same agent alias.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
+            seen_targets.add(key)
+
+    state_dir = get_state_dir(args.state_dir)
+    t_batch = time.monotonic()
+    results_by_index: dict[int, dict[str, Any]] = {}
+    workers = min(max_parallel, len(jobs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(_run_batch_job, idx, job, state_dir_override=args.state_dir): idx
+            for idx, job in enumerate(jobs)
+        }
+        for fut in as_completed(futs):
+            idx = futs[fut]
+            try:
+                results_by_index[idx] = fut.result()
+            except Exception as exc:
+                results_by_index[idx] = {
+                    "index": idx,
+                    "action": str(jobs[idx].get("action") or "spawn"),
+                    "name": str(jobs[idx].get("name") or jobs[idx].get("new_name") or f"job-{idx}"),
+                    "exit_code": 1,
+                    "ok": False,
+                    "run_id": None,
+                    "elapsed_seconds": 0.0,
+                    "result": None,
+                    "error": str(exc),
+                }
+
+    ordered = [results_by_index[i] for i in range(len(jobs))]
+    succeeded = sum(1 for r in ordered if r.get("ok"))
+    failed = len(ordered) - succeeded
+    batch_elapsed = round(time.monotonic() - t_batch, 3)
+
+    if os.environ.get("CODEX_SUBAGENT_IN_BATCH") != "1":
+        with contextlib.suppress(Exception):
+            _record_compact_gate_completion(
+                state_dir,
+                runs=[
+                    {
+                        "run_id": r.get("run_id"),
+                        "agent_name": r.get("name"),
+                        "action": r.get("action"),
+                        "state": "completed" if r.get("ok") else "failed",
+                    }
+                    for r in ordered
+                ],
+            )
+
+    summary = {
+        "command": "batch",
+        "total_jobs": len(ordered),
+        "succeeded": succeeded,
+        "failed": failed,
+        "elapsed_seconds": batch_elapsed,
+        "results": ordered,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if failed == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# Single-Layer PreInvocation Compact Gate Hook
+# ---------------------------------------------------------------------------
+
+def _parse_compact_gate_config() -> tuple[bool, float, int]:
+    raw_en = (os.environ.get("CODEX_SUBAGENT_COMPACT_GATE") or "on").strip().lower()
+    enabled = raw_en not in ("0", "false", "off", "no", "disabled", "disable")
+
+    secs = DEFAULT_COMPACT_GATE_SECONDS
+    raw_s = os.environ.get("CODEX_SUBAGENT_COMPACT_GATE_SECONDS")
+    if raw_s:
+        try:
+            secs = max(0.0, float(raw_s))
+        except ValueError:
+            pass
+
+    toks = DEFAULT_COMPACT_GATE_TOKENS
+    raw_t = os.environ.get("CODEX_SUBAGENT_COMPACT_GATE_TOKENS")
+    if raw_t:
+        try:
+            toks = max(0, int(raw_t))
+        except ValueError:
+            pass
+
+    return enabled, secs, toks
+
+
+def _safe_conv_key(conv_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", conv_id.strip())
+    return cleaned[:80] or "default"
+
+
+def _compact_gate_marker_path(state_dir: Path, conv_id: str) -> Path:
+    hook_dir = state_dir / "hook_state"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    return hook_dir / f"compact_gate_{_safe_conv_key(conv_id)}.json"
+
+
+@contextlib.contextmanager
+def _hook_state_lock(state_dir: Path, timeout_s: float = 2.0):
+    hook_dir = state_dir / "hook_state"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = hook_dir / "hook_state.lock"
+    f = open(lock_path, "a+b")
+    acquired = False
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("hook_state_lock_busy")
+                time.sleep(0.02)
+        yield
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                if os.name == "nt":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(Exception):
+            f.close()
+
+
+def _record_compact_gate_completion(
+    state_dir: Path,
+    *,
+    runs: list[dict[str, Any]],
+    conversation_id: str | None = None,
+    now_epoch: float | None = None,
+) -> bool:
+    conv_id = (conversation_id if conversation_id is not None else os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not conv_id:
+        return False
+    ts = float(now_epoch if now_epoch is not None else time.time())
+    marker_path = _compact_gate_marker_path(state_dir, conv_id)
+    with _hook_state_lock(state_dir):
+        existing: dict[str, Any] = {}
+        if marker_path.is_file():
+            with contextlib.suppress(Exception):
+                loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        prev_runs = list(existing.get("runs") or []) if existing.get("pending") else []
+        merged_runs = (prev_runs + list(runs))[-8:]
+        marker = {
+            "conversation_id": conv_id,
+            "pending": True,
+            "completed_epoch": ts,
+            "completed_at": now_iso(),
+            "runs": merged_runs,
+            "last_gated_planner_step": existing.get("last_gated_planner_step"),
+            "last_gated_epoch": existing.get("last_gated_epoch"),
+        }
+        atomic_write_json(marker_path, marker)
+    return True
+
+
+def _parse_iso_utc_epoch(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any]:
+    """Read tail of transcript.jsonl to extract latest PLANNER_RESPONSE before wakeup."""
+    info: dict[str, Any] = {
+        "found": False,
+        "compacted_since_planner": False,
+        "user_input_after_planner": False,
+        "planner_step": None,
+        "planner_epoch": None,
+        "context_tokens": 0,
+    }
+    if not transcript_path.is_file():
+        return info
+
+    # Read up to last 512 KB so multi-megabyte transcripts stay <5ms.
+    max_bytes = 512 * 1024
+    try:
+        size = transcript_path.stat().st_size
+        with open(transcript_path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                raw_bytes = f.read()
+                nl = raw_bytes.find(b"\n")
+                if nl != -1:
+                    raw_bytes = raw_bytes[nl + 1 :]
+            else:
+                raw_bytes = f.read()
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return info
+
+    for line in reversed(lines):
+        line_s = line.strip()
+        if not line_s:
+            continue
+        try:
+            obj = json.loads(line_s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        stype = obj.get("type")
+        source = obj.get("source")
+        if stype == "CHECKPOINT":
+            info["compacted_since_planner"] = True
+            return info
+        if stype == "USER_INPUT" or source == "USER_EXPLICIT":
+            info["user_input_after_planner"] = True
+            continue
+        if stype == "PLANNER_RESPONSE":
+            inp = obj.get("input_tokens")
+            cr = obj.get("cache_read_tokens")
+            ts_ep = _parse_iso_utc_epoch(obj.get("created_at"))
+            if ts_ep is not None and (inp is not None or cr is not None):
+                info["found"] = True
+                info["planner_step"] = obj.get("step_index")
+                info["planner_epoch"] = ts_ep
+                info["context_tokens"] = int(inp or 0) + int(cr or 0)
+                return info
+    return info
+
+
+def evaluate_compact_gate(
+    payload: dict[str, Any],
+    *,
+    state_dir: Path,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    enabled, threshold_seconds, threshold_tokens = _parse_compact_gate_config()
+    if not enabled:
+        return {}
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return {}
+
+    ts_now = float(now_epoch if now_epoch is not None else time.time())
+    marker_path = _compact_gate_marker_path(state_dir, conv_id)
+    if not marker_path.is_file():
+        return {}
+
+    with _hook_state_lock(state_dir):
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(marker, dict) or not marker.get("pending"):
+            return {}
+
+        # Consume pending flag immediately (strictly one-shot per completion).
+        completed_epoch = float(marker.get("completed_epoch") or 0.0)
+        runs = list(marker.get("runs") or [])
+        last_gated_step = marker.get("last_gated_planner_step")
+        marker["pending"] = False
+        atomic_write_json(marker_path, marker)
+
+        if (ts_now - completed_epoch) > DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS:
+            return {}
+
+        tr_raw = payload.get("transcriptPath")
+        if not tr_raw:
+            return {}
+        tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
+        if (
+            tr_info["compacted_since_planner"]
+            or tr_info["user_input_after_planner"]
+            or not tr_info["found"]
+        ):
+            return {}
+
+        planner_step = tr_info["planner_step"]
+        planner_epoch = float(tr_info["planner_epoch"])
+        context_tokens = int(tr_info["context_tokens"])
+        elapsed_s = ts_now - planner_epoch
+        if elapsed_s < 0:
+            return {}
+
+        # Deduplicate across multiple parallel subagents finishing before user responds:
+        # silently pause subsequent wakeups for the exact same planner step (zero duplicate alerts,
+        # and protects the cold main model from waking up prematurely).
+        if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
+            return {"terminationBehavior": "terminate"}
+
+        if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
+            marker["last_gated_planner_step"] = planner_step
+            marker["last_gated_epoch"] = ts_now
+            atomic_write_json(marker_path, marker)
+
+            mins = elapsed_s / 60.0
+            ctx_k = context_tokens / 1000.0
+            run_refs = [
+                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
+                for r in runs[-4:]
+                if isinstance(r, dict) and r.get("run_id")
+            ]
+            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+            msg = (
+                f"[codex-subagent] Codex subagent returned after {mins:.1f} min while context is "
+                f"~{ctx_k:.0f}k tokens (gate: >{int(threshold_seconds)}s & >={threshold_tokens // 1000}k). "
+                "Paused before main-model cold read. Recommended: switch to Flash -> run /compact -> "
+                "switch back -> reply '继续'. Or reply '继续' directly to proceed without compacting."
+                f"{ref_suffix}"
+            )
+            return {
+                "injectSteps": [{"errorMessage": {"userMessage": msg}}],
+                "terminationBehavior": "terminate",
+            }
+
+    return {}
+
+
+def cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
+    # Strictly fail-open exit 0 so a hook error can never break Antigravity turns.
+    try:
+        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        state_dir = get_state_dir(args.state_dir)
+        out = evaluate_compact_gate(payload, state_dir=state_dir)
+        print(json.dumps(out, ensure_ascii=False))
+    except BaseException:
+        print("{}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
 
@@ -6792,6 +7472,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly discard uncommitted/untracked files and force-remove the managed worktree",
     )
     p_close.set_defaults(func=cmd_close)
+
+    # batch (parallel multi-subagent unified barrier return)
+    p_batch = sub.add_parser(
+        "batch",
+        help="Run multiple independent Codex subagents in parallel and return one unified JSON result",
+    )
+    p_batch.add_argument(
+        "--spec",
+        required=True,
+        help="Path to JSON batch spec file (list or {'jobs': [...]}) or '-' for stdin",
+    )
+    p_batch.add_argument(
+        "--max-parallel",
+        type=int,
+        default=DEFAULT_BATCH_MAX_PARALLEL,
+        help=f"Maximum concurrent subagents (default: {DEFAULT_BATCH_MAX_PARALLEL})",
+    )
+    p_batch.set_defaults(func=cmd_batch)
+
+    # hook (Antigravity lifecycle hook handlers)
+    p_hook = sub.add_parser("hook", help="Internal Antigravity lifecycle hook handlers")
+    hook_sub = p_hook.add_subparsers(dest="hook_command", required=True)
+    p_hook_pre = hook_sub.add_parser(
+        "pre-invocation",
+        help="Fail-open PreInvocation compact-gate hook for Codex subagent returns",
+    )
+    p_hook_pre.set_defaults(func=cmd_hook_pre_invocation)
 
     # update (Git auto-sync / self-update module)
     p_upd = sub.add_parser("update", help="Check or fast-forward sync this plugin from its Git remote")

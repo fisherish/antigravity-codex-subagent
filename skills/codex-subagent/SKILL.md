@@ -1,6 +1,6 @@
 ---
 name: codex-subagent
-description: Orchestrate local OpenAI Codex CLI instances as managed subagents under Antigravity. Use whenever the user asks to command Codex, delegate coding/debugging/exploration to Codex, select Codex models or reasoning efforts, continue a multi-turn Codex session, fork a Codex session, inspect Codex diffs, run standard/adversarial cross-model code review with Codex, or sync plugin updates from Git.
+description: Orchestrate local OpenAI Codex CLI instances as managed subagents under Antigravity. Use whenever the user asks to command Codex, delegate coding/debugging/exploration to Codex, run parallel Codex batches with unified return, select Codex models or reasoning efforts, continue a multi-turn Codex session, fork a Codex session, inspect Codex diffs, run standard/adversarial cross-model code review with Codex, or sync plugin updates from Git.
 ---
 
 # Codex Subagent Orchestrator
@@ -21,6 +21,7 @@ Run `models` first if you need to check newly synced models on the user's accoun
 | :--- | :--- | :--- | :--- |
 | Very simple task (quick scan, simple lookup, trivial edit/script) | `gpt-6-luna` | `low` | `spawn -s read-only --oneshot` or `workspace-write` |
 | Standard / routine task (feature dev, bug fix, unit tests, routine analysis) | `gpt-6.2-sol` | `low` or `medium` | `spawn -s workspace-write` (`--worktree --with-diff` for clean attribution) |
+| Parallel independent heavy jobs | Tier per job | `low` or `medium` | `batch --spec -` (runs concurrently, wakes coordinator once when all finish) |
 | AI image generation / raster image editing | `gpt-6.2-sol` | `low` | `spawn -s workspace-write --windows-sandbox unelevated --extra-config features.image_generation=true --oneshot [--image "<ref>"]` |
 | Complex task (hard debug, concurrency, architecture, deep root-cause) | `gpt-6.2-astra` | `low` or `medium` | `spawn -s read-only` first or `spawn --worktree --with-diff` |
 | Standard code review | `codex-auto-review` | `low` or `medium` | `review --mode standard` |
@@ -32,7 +33,7 @@ Run `models` first if you need to check newly synced models on the user's accoun
 
 ## 2. Command Reference
 
-On Windows PowerShell, set UTF-8 encoding and pipe non-ASCII or multiline prompts via stdin (`--prompt -`) to avoid command-line quoting/encoding corruption:
+On Windows PowerShell, set UTF-8 encoding and pipe non-ASCII or multiline prompts/specs via stdin (`--prompt -` / `--spec -`) to avoid command-line quoting/encoding corruption:
 
 ```powershell
 $py = Join-Path $env:USERPROFILE ".gemini\config\plugins\codex-subagent\skills\codex-subagent\scripts\codex_agent.py"
@@ -73,6 +74,44 @@ $prompt | python $py spawn --name <alias> --role "Image Generator" --cwd "<outpu
 - Pass `--skip-git-check` when `--cwd` is not a Git repository (the controller also auto-detects non-Git dirs).
 - Pass `--timeout <seconds>` (default `300`, `0` = unlimited) for very long tasks.
 
+### Run multiple subagents in parallel with unified barrier return (`batch`)
+When dispatching 2 or more independent heavy Codex jobs, use `batch` so all workers run concurrently under one background command and wake Antigravity **once** when all finish (zero fragmented intermediate wakeups and a single deduplicated compact-gate check):
+```powershell
+$spec = @'
+{
+  "jobs": [
+    {
+      "action": "spawn",
+      "name": "worker-a",
+      "role": "Backend Refactor",
+      "cwd": "<repo_dir>",
+      "worktree": true,
+      "with_diff": true,
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "sandbox": "workspace-write",
+      "prompt": "Implement module A and run its unit tests."
+    },
+    {
+      "action": "spawn",
+      "name": "worker-b",
+      "role": "Log Audit",
+      "cwd": "<repo_dir>",
+      "oneshot": true,
+      "model": "gpt-6-luna",
+      "effort": "low",
+      "sandbox": "read-only",
+      "prompt": "Audit error logs and summarize top failure modes."
+    }
+  ]
+}
+'@
+$spec | python $py batch --spec - --max-parallel 4
+```
+- Supported job actions: `spawn` (default), `send`, `fork`, `review`.
+- Duplicate target agent aliases in the same batch are rejected upfront (exit `2`).
+- Returns one unified JSON summary (`total_jobs`, `succeeded`, `failed`, `elapsed_seconds`, `results` in original order); exits `0` when all jobs succeed and `1` if any job fails (still emitting full structured results for every job).
+
 ### Continue an existing session after its previous turn ends (`send`)
 `send` is strictly **turn-based** (appends a follow-up instruction after the previous turn finishes; concurrent `send` to the same session fails fast with exit code `3`). You may upgrade `--model` or `--effort` mid-session:
 ```powershell
@@ -111,27 +150,40 @@ python $py diff <alias>             # Full 3-tree diff (base->WT, base->index, H
 python $py close <alias> --archive-codex                    # Safe default: archive session while keeping worktree files intact
 python $py close <alias> --archive-codex --remove-worktree  # Safe cleanup: refuses if worktree is dirty or shared with active peer
 python $py update --check           # Check Git remote for plugin updates without modifying files
-python $py update                   # Safe fast-forward sync (`git pull --ff-only`) if working tree is clean
+python $py update                   # Safe manual fast-forward sync (`git pull --ff-only`) if working tree is clean
 ```
 
 ---
 
-## 3. Git Auto-Sync Module (`hooks.json` + `update`)
+## 3. Built-In Lifecycle Hooks (`hooks.json`)
 
-When installed via `git clone`, the bundled `hooks.json` runs `codex_agent.py update --hook` on `SessionStart`:
-- **Cooldown**: Checks at most once every 12 hours (`CODEX_SUBAGENT_UPDATE_COOLDOWN_HOURS`, default `12`), cached inside the state directory (`update_state.json`) so the plugin Git tree stays clean.
-- **Strict safety**: Only fast-forwards (`git pull --ff-only`) when the plugin working tree is completely clean and not diverged; dirty/diverged repos or offline environments never lose changes and never break session startup (fail-open exit `0`).
-- **Modes** (`CODEX_SUBAGENT_AUTO_UPDATE`): `auto` (default, silent fast-forward when clean), `check` (notify only), or `off` (disable hook checks).
+### A. Single-Layer `PreInvocation` Compact Gate (Default: `>180s` & `>=200k` tokens)
+To protect the main Antigravity model from paying an expensive 200k+ cold prefix read after a long Codex run:
+- `codex_agent.py` records a lightweight per-conversation completion marker right as `spawn` / `send` / `fork` / `review` / `batch` finishes (batch children suppress markers so only the unified parent writes one).
+- On the immediately following `PreInvocation`, `codex_agent.py hook pre-invocation` reads the marker (one-shot consumption) and inspects `transcript.jsonl`:
+  - Wait `<= 180s` **or** context `< 200k` → allows immediately (`{}`).
+  - Wait `> 180s` **and** context `>= 200k` → pauses with `terminationBehavior: "terminate"` and an actionable notice **before** the main model issues an API call, letting the user switch to Flash → `/compact` → switch back → reply `"继续"`, or reply `"继续"` directly without compacting.
+  - **Multi-subagent deduplication**: if multiple parallel subagents finish before the user responds, subsequent wakeups for the same `PLANNER_RESPONSE` step are silently paused without emitting duplicate warning banners.
+- Environment variable overrides:
+  - `CODEX_SUBAGENT_COMPACT_GATE`: `on` (default) | `off`
+  - `CODEX_SUBAGENT_COMPACT_GATE_SECONDS`: `180` (default)
+  - `CODEX_SUBAGENT_COMPACT_GATE_TOKENS`: `200000` (default)
+
+### B. Git Update Module (`update` + Optional `SessionStart` Auto-Sync)
+- **Manual by default**: `CODEX_SUBAGENT_AUTO_UPDATE` defaults to `off`, so `SessionStart` makes zero network calls unless you opt in. Update manually anytime with `python $py update` (or `update --check`).
+- **Opt-in auto-sync**: Set `CODEX_SUBAGENT_AUTO_UPDATE=auto` (silent `git pull --ff-only` when the plugin working tree is clean, 12-hour cooldown via `CODEX_SUBAGENT_UPDATE_COOLDOWN_HOURS`) or `check` (notify only).
+- **Strict safety**: Dirty/diverged repos or offline environments are skipped safely and never clobber local changes or block session startup (fail-open exit `0`).
 
 ---
 
-## 4. Async Execution & Missed-Notification Recovery
+## 4. Async Execution, Parallel Overlap & Missed-Notification Recovery
 
-1. Run `spawn`, `send`, `fork`, and `review` via `run_command` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 300`.
+1. Run `spawn`, `send`, `fork`, `review`, and `batch` via `run_command` with `NotificationTimeoutSeconds: 300`.
+   - Use `WaitMsBeforeAsync: 500` when the current plan already has an independent, non-conflicting step Antigravity can advance while Codex works (overlapping execution and keeping the main cache warm).
+   - Use `WaitMsBeforeAsync: 5000` (or `500`) and stop cleanly to wait for wakeup when the next step depends on Codex's output — never invent busywork or poll.
 2. The controller prints `RUN_ID=<id>` on stdout immediately before invoking Codex.
-3. Once backgrounded, **do NOT poll** — continue other parallel work or end your turn and wait for Antigravity's reactive wakeup notification.
-4. You may spawn multiple **distinct** named agents in parallel (each in its own `--worktree` if writing).
-5. If a background notification is ever missed or ambiguous, call `python $py inspect --run-id <id>` to recover the authoritative `state`, `exit_code`, `report_valid`, and `report`.
+3. For 2+ independent heavy subagents, prefer `codex_agent.py batch --spec -` so all run in parallel and return once together.
+4. If a background notification is ever missed or paused by the compact gate, call `python $py inspect --run-id <id>` to recover the authoritative `state`, `exit_code`, `report_valid`, and `report`.
 
 ---
 

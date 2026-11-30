@@ -8,6 +8,11 @@ This machine has the local **Codex Subagent Orchestrator** (`codex-subagent`) in
 - Prefer isolated `--worktree` for attributed write tasks and parallel workers; audit changes via `--with-diff` (inline) or `codex_agent.py diff <name>` before accepting or merging.
 - Never invoke raw `codex exec` ad-hoc when managing persistent sessions — always go through `codex_agent.py` so `run_id`, per-session locks, Windows Job Object cleanup, and strict schema validation stay intact.
 
+## Async Overlap, Batch Return & Cache Hygiene
+- **Opportunistic async overlap (never invent busywork)**: When launching a heavy Codex task, check whether the current plan already contains an independent, non-conflicting step Antigravity can advance right now. If yes, background Codex immediately (`WaitMsBeforeAsync: 500`) and proceed with that independent step (this both saves wall time and naturally keeps the main conversation's prefix cache warm). If the next step depends on Codex's result, stop cleanly and wait for wakeup — NEVER invent filler checks or poll.
+- **Multi-subagent unified return (`batch`)**: When launching 2 or more independent heavy Codex subagents, prefer `codex_agent.py batch --spec -` so all workers execute concurrently in one background task and wake Antigravity **once** after all finish (eliminating fragmented intermediate wakeups and repeated cache misses).
+- **PreInvocation compact gate**: A single-layer `PreInvocation` hook automatically guards against main-model cold reads when Codex returns after `>180s` with context `>=200k` tokens (deduplicated across parallel workers; configurable via `CODEX_SUBAGENT_COMPACT_GATE*` env vars). If a turn pauses at the gate and the user replies to continue (with or without `/compact`), recover any finished run via `inspect --run-id <id>` if needed.
+
 ## Model & Reasoning Effort Routing
 Run `python $py models` to verify the models available on the user's local Codex account. Recommended tiers:
 - **Very simple tasks** (quick scan, trivial lookup/format, tiny one-off script): use `gpt-6-luna` (or the fastest lightweight tier available) with `--effort low`.
@@ -19,17 +24,19 @@ Run `python $py models` to verify the models available on the user's local Codex
 - Controller path:
   - Windows PowerShell: `$py = Join-Path $env:USERPROFILE ".gemini\config\plugins\codex-subagent\skills\codex-subagent\scripts\codex_agent.py"`
   - macOS / Linux: `py="$HOME/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py"`
-- On Windows PowerShell, set UTF-8 (`[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8`), pipe prompts via `--prompt -`, and run with `WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 300` (no polling).
+- On Windows PowerShell, set UTF-8 (`[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8`), pipe prompts/specs via `--prompt -` / `--spec -`, and run with `WaitMsBeforeAsync: 500` (when overlapping independent work) or `5000` (otherwise), `NotificationTimeoutSeconds: 300` (no polling).
 - **One-shot exploration / server / audit** (auto-archives on `status=="done"`, saves `close` turn; disallowed with `--worktree`):
   `$prompt | python $py spawn --name <alias> --role <role> --cwd "<dir>" --model gpt-6-luna --effort low --sandbox read-only --oneshot --prompt -`
 - **Isolated worktree coding** (returns inline `diff_summary`, saves separate `diff` turn):
   `$prompt | python $py spawn --name <alias> --role <role> --cwd "<dir>" --worktree --model gpt-6.2-sol --effort medium --sandbox workspace-write --with-diff --prompt -`
+- **Parallel multi-subagent batch** (all workers run concurrently, single unified JSON return on completion):
+  `$specJson | python $py batch --spec - [--max-parallel 4]`
 - **Image generation / editing** (uses Codex's native `image_gen` — pass `--image <ref_path>` for reference/edit; save final PNG into the user's configured output directory; **inline display rule**: after generation, ALWAYS also copy the final PNG into the current conversation's `<Artifact Directory Path>/<filename>.png` and embed it directly in the chat reply as `![caption](file:///<Artifact Directory Path>/<filename>.png)` so the image renders inline in chat just like native image generation, alongside a clickable link to the saved file):
   `$prompt | python $py spawn --name <alias> --role "Image Generator" --cwd "<out_dir>" --skip-git-check --model gpt-6.2-sol --effort low --sandbox workspace-write --windows-sandbox unelevated --extra-config features.image_generation=true --oneshot [--image "<ref>"] --prompt -`
 - **Follow-up / Review / Close / Update**:
   - `send <alias> [--with-diff] --prompt -` | `diff <alias>` | `close <alias> --archive-codex [--remove-worktree]`
   - `review --cwd "<dir>" --mode standard|adversarial --effort medium --uncommitted [--focus "..."]`
-  - `update [--check]` (fast-forward sync this plugin from its Git remote)
+  - `update [--check]` (manual fast-forward sync from Git remote; opt into `SessionStart` auto-sync via `CODEX_SUBAGENT_AUTO_UPDATE=auto`)
 - **Windows SSH/network note**: While Codex Desktop is running on Windows, add `--windows-sandbox unelevated --extra-config sandbox_workspace_write.network_access=true` for tasks needing outbound SSH/network.
 
 ## Coordinator Communication & Translation Rule ("上传下达，说人话")

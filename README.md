@@ -1,6 +1,6 @@
 # Antigravity Codex Subagent Orchestrator (`codex-subagent`)
 
-> Turn your local **OpenAI Codex CLI** into a managed, schema-validated, Git-worktree-isolated pool of subagents under **Google Antigravity** — with built-in native `image_gen` delegation, adversarial code review, human-voice translation rules, and automatic Git self-sync.
+> Turn your local **OpenAI Codex CLI** into a managed, schema-validated, Git-worktree-isolated pool of subagents under **Google Antigravity** — with parallel `batch` barrier return, single-layer `PreInvocation` cache compact gate, native `image_gen` delegation, adversarial code review, human-voice translation rules, and safe Git sync.
 
 [English](#features) · [中文说明](#中文简介)
 
@@ -11,6 +11,9 @@
 - **Zero-Dependency Control Plane (`codex_agent.py`)**: Pure Python standard library. Automatically resolves the official local `codex` binary (including Windows Store / Codex Desktop App bundled `codex.exe` or `codex` on `PATH`).
 - **Smart Model & Reasoning Effort Routing**: Dynamically inspects your local Codex models (`codex_agent.py models`) and routes simple / standard / complex / review tasks across tiers while capping default reasoning effort at `low`/`medium`.
 - **Turn-Based Multi-Round Sessions (`spawn` / `send` / `fork`)**: Start named subagents, continue conversations with exact session continuity, or fork an idle session into an isolated Git worktree.
+- **Parallel Multi-Subagent Unified Return (`batch`)**: Launch multiple independent Codex subagents concurrently under a single background command (`codex_agent.py batch --spec -`) and wake Antigravity **once** after all workers finish — cutting wall time and eliminating fragmented intermediate wakeups.
+- **Opportunistic Async Parallel Overlap**: Encourages Antigravity to background heavy Codex runs (`WaitMsBeforeAsync: 500`) and advance already-planned independent work (keeping the main conversation's prefix cache naturally warm) while strictly forbidding invented busywork or polling.
+- **Single-Layer `PreInvocation` Compact Gate (`180s + 200k`)**: Automatically pauses right before the main model wakes up on a Codex return when wait time exceeds **180s** AND context is **>= 200k tokens** (deduplicated across parallel workers), letting you compact cheaply (e.g., switch to Flash → `/compact` → switch back) or continue immediately with zero wasted cold-read tokens.
 - **Strict Structured Contracts & Process Safety**: Enforces `--output-schema` JSON reports (`done | needs_guidance | blocked` for tasks; `approve | request_changes | needs_discussion` + structured `findings` for reviews), with per-session locks, Windows Job Object (`KILL_ON_JOB_CLOSE`) cleanup, dual-PID orphan protection, and crash reconciliation.
 - **Low-Turn Orchestration (`--oneshot` & `--with-diff`)**:
   - `--oneshot`: Auto-archives non-worktree runs on valid `status=="done"` (saving a separate `close` turn).
@@ -18,7 +21,7 @@
 - **Native Codex Image Generation & Inline Chat Display**: Delegates AI bitmap generation/editing via `-c features.image_generation=true --oneshot` (with optional `--image <ref>`) and renders outputs inline in Antigravity chat.
 - **Read-Only Standard & Adversarial Code Review**: Runs isolated read-only reviews anchored cleanly at `git merge-base` (`--uncommitted`, `--base`, or `--commit`).
 - **Human-Voice Intermediary Rule ("上传下达，说人话")**: Keeps Antigravity acting as a thoughtful human teammate rather than pasting robotic subagent JSON receipts verbatim.
-- **Built-In Git Auto-Sync (`hooks.json` + `update`)**: Automatically checks upstream Git updates on `SessionStart` with a 12-hour cooldown and safely fast-forwards (`git pull --ff-only`) when the working tree is clean — zero risk of clobbering local changes, zero slowdown when offline.
+- **Safe Git Update Module (`update` + Opt-In Auto-Sync)**: Manual updates by default (`python codex_agent.py update`, using safe `git pull --ff-only` only when clean); opt into automatic `SessionStart` sync with `CODEX_SUBAGENT_AUTO_UPDATE=auto`.
 
 ---
 
@@ -56,14 +59,17 @@ Once cloned into `~/.gemini/config/plugins/codex-subagent`, Antigravity discover
 
 ## Configuration (Optional)
 
-All configuration is done via environment variables so your plugin Git working tree stays clean for automatic updates:
+All configuration is done via environment variables so your plugin Git working tree stays clean:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `CODEX_SUBAGENT_HOME` | `~/.codex-subagent/state` | Directory for session registry, run journals, logs, managed worktrees, and update cache |
+| `CODEX_SUBAGENT_HOME` | `~/.codex-subagent/state` | Directory for session registry, run journals, logs, managed worktrees, hook state, and update cache |
 | `CODEX_BIN` | Auto-detected | Explicit path to `codex` / `codex.exe` |
-| `CODEX_SUBAGENT_AUTO_UPDATE` | `auto` | Git auto-sync mode on `SessionStart`: `auto` (silent `--ff-only` when clean), `check` (notify only), or `off` |
-| `CODEX_SUBAGENT_UPDATE_COOLDOWN_HOURS` | `12` | Minimum hours between automatic hook checks |
+| `CODEX_SUBAGENT_AUTO_UPDATE` | `off` (manual) | `SessionStart` Git sync mode: `off` (default manual update via `update`), `auto` (silent `--ff-only` when clean), or `check` (notify only) |
+| `CODEX_SUBAGENT_UPDATE_COOLDOWN_HOURS` | `12` | Minimum hours between automatic `SessionStart` checks when auto-update is enabled |
+| `CODEX_SUBAGENT_COMPACT_GATE` | `on` | Single-layer `PreInvocation` compact gate on Codex return: `on` or `off` |
+| `CODEX_SUBAGENT_COMPACT_GATE_SECONDS` | `180` | Minimum wait duration (seconds) before the compact gate can trigger |
+| `CODEX_SUBAGENT_COMPACT_GATE_TOKENS` | `200000` | Minimum context token count before the compact gate can trigger |
 
 ---
 
@@ -73,10 +79,13 @@ All configuration is done via environment variables so your plugin Git working t
 # List available local Codex models
 python ~/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py models
 
+# Run multiple Codex subagents concurrently with one unified return
+python ~/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py batch --spec jobs.json
+
 # Check for upstream plugin updates without modifying files
 python ~/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py update --check
 
-# Apply fast-forward update immediately (refuses if working tree is dirty or diverged)
+# Apply fast-forward update manually (refuses if working tree is dirty or diverged)
 python ~/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py update
 
 # Run portable regression test suite
@@ -89,14 +98,14 @@ For maintainers publishing updates back to GitHub:
 python scripts/publish.py --dry-run
 
 # Audit + test + bump patch version + commit + push
-python scripts/publish.py --bump patch --message "feat: improve update module" --push
+python scripts/publish.py --bump patch --message "feat: improve orchestration" --push
 ```
 
 ---
 
 ## Responsible Use Note
 
-This plugin invokes your **official local `codex` CLI binary** on demand under single-user interactive sessions — it does **not** expose an HTTP reverse proxy, extract OAuth tokens, or bypass account rate limits. Please keep concurrency modest (1–3 interactive subagents) and use an official OpenAI Developer API key if you build high-concurrency unattended automation pipelines.
+This plugin invokes your **official local `codex` CLI binary** on demand under single-user interactive sessions — it does **not** expose an HTTP reverse proxy, extract OAuth tokens, or bypass account rate limits. Please keep concurrency modest (1–4 interactive subagents) and use an official OpenAI Developer API key if you build high-concurrency unattended automation pipelines.
 
 ---
 
@@ -104,9 +113,11 @@ This plugin invokes your **official local `codex` CLI binary** on demand under s
 
 **Antigravity Codex Subagent Orchestrator** 是一个零依赖的 Google Antigravity 全局插件，用来把本机正版 **OpenAI Codex CLI** 编排成受控的子代理池：
 
-- **Antigravity 主控 + Codex 干活（Hub-and-Spoke）**：支持多轮对话（`spawn` / `send` / `fork`）、独立 Git Worktree 隔离修改与内联 Diff 审计（`--with-diff`）、一次性任务自动归档（`--oneshot`）、只读标准/对抗式 Code Review，以及调用 Codex 原生 `image_gen` 生图并在对话中直接内嵌展示。
+- **Antigravity 主控 + Codex 干重活（Hub-and-Spoke）**：支持多轮对话（`spawn` / `send` / `fork`）、独立 Git Worktree 隔离修改与内联 Diff 审计（`--with-diff`）、一次性任务自动归档（`--oneshot`）、只读标准/对抗式 Code Review，以及调用 Codex 原生 `image_gen` 生图并在对话中直接内嵌展示。
+- **异步并行 + 多子代理统一回传（`batch`）**：派发 Codex 重活时若有现成独立步骤可顺手推进（`WaitMsBeforeAsync: 500`，严禁伪工作/轮询）；派发多个独立子代理时用 `codex_agent.py batch --spec -` 并发跑完后**一次性统一唤醒**，避免碎片化打断和重复掉缓存。
+- **单层 `PreInvocation` 缓存压缩门禁（默认 `>180s` 且 `≥200k`）**：仅在 Codex 回传即将唤醒主模型的一层触发（多子代理并发自动去重，不重复弹窗）；若等待超过 3 分钟且上下文达到 200k，在主模型冷读前硬刹车提醒（可切 Flash `/compact` 后切回继续，或直接回复继续），支持通过 `CODEX_SUBAGENT_COMPACT_GATE*` 环境变量随时调整或关闭。
 - **内置“上传下达、说人话”规则**：要求 Antigravity 消化并转译子代理的 JSON 报告，不再原样复读机器腔。
-- **内置自动同步 Git 更新模块**：通过 `hooks.json` 在 `SessionStart` 按 12 小时冷却静默检查 GitHub 更新；工作区干净时自动 `git pull --ff-only` 同步，存在未提交改动或离线时自动跳过、绝不覆盖本地修改。支持通过环境变量 `CODEX_SUBAGENT_AUTO_UPDATE=check|off` 切换为仅提醒或关闭。
+- **安全的 Git 更新模块（默认手动更新，可选自动同步）**：默认采用**手动更新**（随时运行 `python $py update` 安全 `git pull --ff-only`，工作区有改动绝不覆盖）；如需开启 `SessionStart` 自动同步，设置环境变量 `CODEX_SUBAGENT_AUTO_UPDATE=auto` 即可。
 
 ### 一键安装（Windows PowerShell）
 ```powershell

@@ -303,37 +303,51 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     assert rc == 4 and j["status"] == "skipped_dirty_worktree" and j["updated"] is False, j
     assert (local_clone / "local_note.txt").read_text(encoding="utf-8").strip() == "dirty"
 
-    # 4) Hook mode on dirty tree returns exit 0 with helpful injectSteps notice
-    rc_h, out_h = run_cli(
-        ca,
-        ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
-        stdin_text='{"hookEventName":"SessionStart"}',
-    )
+    # 4) Default mode (CODEX_SUBAGENT_AUTO_UPDATE unset) is manual -> hook returns {} without network/pull
+    clean_env = {k: v for k, v in os.environ.items() if k != "CODEX_SUBAGENT_AUTO_UPDATE"}
+    with mock.patch.dict(os.environ, clean_env, clear=True):
+        rc_def, out_def = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
+            stdin_text='{"hookEventName":"SessionStart"}',
+        )
+    assert rc_def == 0 and json.loads(out_def) == {}, out_def
+    assert (local_clone / "README.md").read_text(encoding="utf-8").strip() == "v1"
+
+    # 5) Opt-in auto mode on dirty tree returns exit 0 with helpful injectSteps notice
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
+        rc_h, out_h = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
+            stdin_text='{"hookEventName":"SessionStart"}',
+        )
     jh = json.loads(out_h)
     assert rc_h == 0 and "injectSteps" in jh and "skipped_dirty_worktree" in jh["injectSteps"][0]["systemMessage"]["systemMessage"], jh
 
     # Clean up untracked file
     (local_clone / "local_note.txt").unlink()
 
-    # 5) Hook mode with cooldown skips network immediately and prints {}
-    rc_cd, out_cd = run_cli(
-        ca,
-        ["--state-dir", str(state_dir), "update", "--hook", "--cooldown-hours", "24", "--repo-dir", str(local_clone)],
-        stdin_text="{}",
-    )
+    # 6) Opt-in auto mode with cooldown skips network immediately and prints {}
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
+        rc_cd, out_cd = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "update", "--hook", "--cooldown-hours", "24", "--repo-dir", str(local_clone)],
+            stdin_text="{}",
+        )
     assert rc_cd == 0 and json.loads(out_cd) == {}, out_cd
 
-    # 6) Hook mode with --force performs clean fast-forward auto-sync!
-    rc_sync, out_sync = run_cli(
-        ca,
-        ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
-        stdin_text="{}",
-    )
+    # 7) Opt-in auto mode with --force performs clean fast-forward auto-sync!
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
+        rc_sync, out_sync = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
+            stdin_text="{}",
+        )
     js = json.loads(out_sync)
     assert rc_sync == 0 and "injectSteps" in js and "v1.1.1" in js["injectSteps"][0]["systemMessage"]["systemMessage"], js
     assert (local_clone / "README.md").read_text(encoding="utf-8").strip() == "v2"
 
-    # 7) CODEX_SUBAGENT_AUTO_UPDATE=off disables hook completely
+    # 8) CODEX_SUBAGENT_AUTO_UPDATE=off disables hook completely
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "off"}):
         rc_off, out_off = run_cli(
             ca,
@@ -342,7 +356,18 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
         )
     assert rc_off == 0 and json.loads(out_off) == {}
 
-    # 8) Diverged branch refuses update
+    # 9) Manual CLI update still works when CODEX_SUBAGENT_AUTO_UPDATE is unset
+    (upstream_work / "plugin.json").write_text(json.dumps({"name": "codex-subagent", "version": "1.1.2"}) + "\n", encoding="utf-8")
+    (upstream_work / "README.md").write_text("v2.5\n", encoding="utf-8")
+    git(upstream_work, "add", "-A")
+    git(upstream_work, "commit", "-m", "release v1.1.2")
+    git(upstream_work, "push", "origin", "main")
+    with mock.patch.dict(os.environ, clean_env, clear=True):
+        rc_man, out_man = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
+    jman = json.loads(out_man)
+    assert rc_man == 0 and jman["status"] == "updated" and jman["version_after"] == "1.1.2", jman
+
+    # 10) Diverged branch refuses update
     (upstream_work / "README.md").write_text("v3-upstream\n", encoding="utf-8")
     git(upstream_work, "add", "README.md")
     git(upstream_work, "commit", "-m", "upstream v3")
@@ -358,13 +383,169 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     jdiv = json.loads(out_div)
     assert rc_div == 4 and jdiv["status"] == "skipped_diverged" and jdiv["ahead_count"] == 1 and jdiv["behind_count"] == 1, jdiv
 
-    # 9) Non-git directory returns not_a_git_repo cleanly
+    # 11) Non-git directory returns not_a_git_repo cleanly
     non_git = tmp / "plain_dir"
     non_git.mkdir()
     rc_ng, out_ng = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(non_git)])
     assert rc_ng == 1 and json.loads(out_ng)["status"] == "not_a_git_repo"
 
-    print("[PASS] T3: Git auto-sync module (up_to_date, check, dirty guard, cooldown, ff-only hook, off mode, diverged, non-git)")
+    print("[PASS] T3: Git update module (default manual, opt-in auto hook, dirty guard, cooldown, ff-only, diverged, non-git)")
+
+
+def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
+    state_dir = tmp / "state_batch"
+    work = tmp / "work_batch"
+    work.mkdir(parents=True)
+
+    # 1) Validation guardrails: duplicate names & empty jobs
+    dup_spec = json.dumps({
+        "jobs": [
+            {"action": "spawn", "name": "dup-a", "cwd": str(work), "prompt": "p1"},
+            {"action": "spawn", "name": "dup-a", "cwd": str(work), "prompt": "p2"},
+        ]
+    })
+    rc_dup, out_dup = run_cli(
+        ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=dup_spec
+    )
+    assert rc_dup == 2 and json.loads(out_dup)["error"] == "duplicate_batch_agent_name", out_dup
+
+    rc_empty, out_empty = run_cli(
+        ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text='{"jobs": []}'
+    )
+    assert rc_empty == 2 and json.loads(out_empty)["error"] == "invalid_batch_jobs", out_empty
+
+    # 2) Parallel execution with unified barrier return & single compact-gate marker
+    captured_envs = []
+
+    def fake_subproc_run(cmd, *, input=None, capture_output=False, text=False, encoding=None, errors=None, env=None, **kw):
+        captured_envs.append(dict(env or {}))
+        # Find --name value
+        name = "unknown"
+        if "--name" in cmd:
+            name = cmd[cmd.index("--name") + 1]
+        if name == "worker-fail":
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout='RUN_ID=run-fail-1\n{"status":"failed","error":"boom"}\n', stderr="mock failure"
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=f'RUN_ID=run-{name}\n' + json.dumps({"agent": name, "status": "done", "summary": f"ok {name}"}) + "\n",
+            stderr="",
+        )
+
+    spec_ok = json.dumps({
+        "jobs": [
+            {"action": "spawn", "name": "worker-a", "cwd": str(work), "oneshot": True, "prompt": "task A"},
+            {"action": "spawn", "name": "worker-b", "cwd": str(work), "oneshot": True, "prompt": "task B"},
+        ]
+    })
+    with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-batch-1"}), \
+         mock.patch.object(ca.subprocess, "run", side_effect=fake_subproc_run):
+        rc_ok, out_ok = run_cli(
+            ca, ["--state-dir", str(state_dir), "batch", "--spec", "-", "--max-parallel", "2"], stdin_text=spec_ok
+        )
+    assert rc_ok == 0, out_ok
+    j_ok = json.loads(out_ok)
+    assert j_ok["total_jobs"] == 2 and j_ok["succeeded"] == 2 and j_ok["failed"] == 0, j_ok
+    assert [r["name"] for r in j_ok["results"]] == ["worker-a", "worker-b"], j_ok
+    assert [r["run_id"] for r in j_ok["results"]] == ["run-worker-a", "run-worker-b"], j_ok
+    assert all(e.get("CODEX_SUBAGENT_IN_BATCH") == "1" for e in captured_envs)
+
+    # Single compact-gate marker written with both runs
+    marker_path = ca._compact_gate_marker_path(state_dir, "conv-batch-1")
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["pending"] is True and len(marker["runs"]) == 2, marker
+
+    # 3) Partial failure returns exit 1 while still returning all structured results
+    spec_mix = json.dumps([
+        {"action": "spawn", "name": "worker-ok", "cwd": str(work), "prompt": "ok"},
+        {"action": "spawn", "name": "worker-fail", "cwd": str(work), "prompt": "fail"},
+    ])
+    with mock.patch.object(ca.subprocess, "run", side_effect=fake_subproc_run):
+        rc_mix, out_mix = run_cli(
+            ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=spec_mix
+        )
+    assert rc_mix == 1, out_mix
+    j_mix = json.loads(out_mix)
+    assert j_mix["succeeded"] == 1 and j_mix["failed"] == 1 and j_mix["results"][1]["stderr"] == "mock failure", j_mix
+
+    print("[PASS] T4: Multi-subagent unified batch (validation, parallel barrier, single marker, partial failure)")
+
+
+def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
+    state_dir = tmp / "state_gate"
+    tr = tmp / "transcript.jsonl"
+    conv_id = "conv-gate-test"
+    base_epoch = 1764500000.0
+
+    def write_tr(entries: list[dict]) -> None:
+        tr.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    def iso_at(ep: float) -> str:
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(ep, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    payload = {"conversationId": conv_id, "transcriptPath": str(tr), "hookEventName": "PreInvocation"}
+
+    # 1) Normal chat with no Codex marker -> allow {}
+    write_tr([{"step_index": 10, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 300), "input_tokens": 5000, "cache_read_tokens": 250000}])
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+
+    # 2) Codex returned in 120s (<= 180s) even with 250k -> allow {}
+    write_tr([{"step_index": 11, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 120), "input_tokens": 5000, "cache_read_tokens": 245000}])
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-fast", "agent_name": "a1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+
+    # 3) Codex returned in 240s (> 180s) but context is 190k (< 200k) -> allow {}
+    write_tr([{"step_index": 12, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 10000, "cache_read_tokens": 180000}])
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-small", "agent_name": "a2"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+
+    # 4) Codex returned in 240s (> 180s) AND context is 220k (>= 200k) -> terminate with 1 actionable warning!
+    write_tr([{"step_index": 13, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 15000, "cache_read_tokens": 205000}])
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-1", "agent_name": "worker-1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    res_gate = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
+    assert res_gate.get("terminationBehavior") == "terminate" and "injectSteps" in res_gate, res_gate
+    msg = res_gate["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "run-heavy-1" in msg and "220k" in msg, msg
+
+    # 5) Multi-subagent deduplication: Worker 2 finishes 10s later on the SAME planner step (13) before user responds
+    # -> silently pauses without duplicate warning banner!
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-2", "agent_name": "worker-2"}], conversation_id=conv_id, now_epoch=base_epoch + 9)
+    res_dup = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 10)
+    assert res_dup == {"terminationBehavior": "terminate"}, res_dup
+
+    # 6) User replies "继续" directly without compacting -> pending is False & USER_INPUT after planner -> allow {}!
+    write_tr([
+        {"step_index": 13, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 15000, "cache_read_tokens": 205000},
+        {"step_index": 14, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso_at(base_epoch + 20)},
+    ])
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 21) == {}
+
+    # Even if a marker arrives right after user explicitly replied on step 14 -> allow {}
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-3", "agent_name": "worker-3"}], conversation_id=conv_id, now_epoch=base_epoch + 21)
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 22) == {}
+
+    # 7) After /compact (CHECKPOINT step after planner) -> allow {}
+    write_tr([
+        {"step_index": 15, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 300), "input_tokens": 250000, "cache_read_tokens": 0},
+        {"step_index": 16, "type": "CHECKPOINT", "created_at": iso_at(base_epoch - 5)},
+    ])
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-post-cp", "agent_name": "worker-4"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+
+    # 8) Env overrides: off disables completely; lower custom thresholds trigger
+    write_tr([{"step_index": 20, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 90), "input_tokens": 60000, "cache_read_tokens": 0}])
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-env-off", "agent_name": "w5"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE": "off"}):
+        assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE": "on", "CODEX_SUBAGENT_COMPACT_GATE_SECONDS": "60", "CODEX_SUBAGENT_COMPACT_GATE_TOKENS": "50000"}):
+        res_custom = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
+        assert res_custom.get("terminationBehavior") == "terminate" and "injectSteps" in res_custom, res_custom
+
+    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, multi-worker dedup, user continue, checkpoint, env overrides)")
 
 
 def main() -> int:
@@ -374,6 +555,8 @@ def main() -> int:
         test_oneshot_guardrails(ca, tmp)
         test_oneshot_and_with_diff(ca, tmp)
         test_git_update_module(ca, tmp)
+        test_batch_unified_return(ca, tmp)
+        test_compact_gate_pre_invocation(ca, tmp)
     print("\nALL TESTS PASSED.")
     return 0
 

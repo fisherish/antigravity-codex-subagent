@@ -1,11 +1,12 @@
 {
   "name": "codex-subagent",
   "displayName": "Codex Subagent Orchestrator",
-  "version": "1.1.0",
-  "description": "Orchestrate local OpenAI Codex CLI instances as managed subagents under Antigravity with model/effort routing, turn-based sessions, isolated worktree diffs, native image generation, structured code review, and automatic Git sync.",
+  "version": "1.2.0",
+  "description": "Orchestrate local OpenAI Codex CLI instances as managed subagents under Antigravity with model/effort routing, turn-based sessions, parallel batch barrier return, isolated worktree diffs, native image generation, structured code review, PreInvocation cache compact gate, and Git sync.",
   "suggestedPrompts": [
     "列出当前本机可用的 Codex 模型和推理档位",
     "派一个 Codex 子代理在独立 worktree 中实现并自测这个模块",
+    "并行派多个 Codex 子代理完成独立重活并统一汇总结果",
     "用 Codex 对当前未提交改动做一次对抗式代码审查"
   ]
 }
