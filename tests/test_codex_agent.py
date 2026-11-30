@@ -545,7 +545,32 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         res_custom = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
         assert res_custom.get("terminationBehavior") == "terminate" and "injectSteps" in res_custom, res_custom
 
-    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, multi-worker dedup, user continue, checkpoint, env overrides)")
+    # 9) Inflight marker survives fast WaitMsBeforeAsync=500 parallel work and catches later NotificationTimeoutSeconds wakeup!
+    write_tr([{"step_index": 30, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 5), "input_tokens": 220000, "cache_read_tokens": 0}])
+    ca._record_compact_gate_inflight(
+        state_dir,
+        inflight_key="run:run-long-1",
+        runs=[{"run_id": "run-long-1", "agent_name": "long-worker"}],
+        conversation_id=conv_id,
+        now_epoch=base_epoch - 5,
+    )
+    # 5s later (parallel work turn): allowed, and inflight remains intact
+    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    # 300s later (NotificationTimeoutSeconds=300 wakeup while still running): paused by gate!
+    res_timeout = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 295)
+    assert res_timeout.get("terminationBehavior") == "terminate" and "timeout wakeup" in res_timeout["injectSteps"][0]["errorMessage"]["userMessage"], res_timeout
+    # Completion clears inflight and deduplicates against same planner step
+    ca._record_compact_gate_completion(
+        state_dir,
+        runs=[{"run_id": "run-long-1", "agent_name": "long-worker"}],
+        conversation_id=conv_id,
+        now_epoch=base_epoch + 320,
+        clear_inflight_key="run:run-long-1",
+    )
+    res_post_comp = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 321)
+    assert res_post_comp == {"terminationBehavior": "terminate"}, res_post_comp
+
+    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, multi-worker dedup, user continue, checkpoint, env overrides)")
 
 
 def main() -> int:

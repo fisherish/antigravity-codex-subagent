@@ -48,6 +48,7 @@ DEFAULT_COMPACT_GATE_ENABLED = True
 DEFAULT_COMPACT_GATE_SECONDS = 180.0
 DEFAULT_COMPACT_GATE_TOKENS = 200_000
 DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS = 60.0
+DEFAULT_COMPACT_GATE_INFLIGHT_TTL_SECONDS = 3600.0
 DEFAULT_BATCH_MAX_PARALLEL = 4
 
 DEFAULT_MODEL = "gpt-6.2-sol"
@@ -2437,6 +2438,21 @@ def execute_codex_turn(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
 
+    inflight_key = f"run:{run_id}"
+    if os.environ.get("CODEX_SUBAGENT_IN_BATCH") != "1":
+        with contextlib.suppress(Exception):
+            _record_compact_gate_inflight(
+                state_dir,
+                inflight_key=inflight_key,
+                runs=[
+                    {
+                        "run_id": run_id,
+                        "agent_name": run_record.get("agent_name"),
+                        "action": run_record.get("kind") or schema_kind,
+                    }
+                ],
+            )
+
     try:
         with (
             open(events_path, "w", encoding="utf-8", newline="\n") as ev_f,
@@ -2536,6 +2552,7 @@ def execute_codex_turn(
                         "state": final_record.get("state"),
                     }
                 ],
+                clear_inflight_key=inflight_key,
             )
     return final_record
 
@@ -6928,6 +6945,20 @@ def cmd_batch(args: argparse.Namespace) -> int:
             seen_targets.add(key)
 
     state_dir = get_state_dir(args.state_dir)
+    batch_inflight_key = f"batch:{uuid.uuid4().hex[:12]}"
+    if os.environ.get("CODEX_SUBAGENT_IN_BATCH") != "1":
+        with contextlib.suppress(Exception):
+            _record_compact_gate_inflight(
+                state_dir,
+                inflight_key=batch_inflight_key,
+                runs=[
+                    {
+                        "agent_name": str(j.get("name") or j.get("new_name") or f"job-{i}"),
+                        "action": str(j.get("action") or "spawn").strip().lower(),
+                    }
+                    for i, j in enumerate(jobs)
+                ],
+            )
     t_batch = time.monotonic()
     results_by_index: dict[int, dict[str, Any]] = {}
     workers = min(max_parallel, len(jobs))
@@ -6971,6 +7002,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                     }
                     for r in ordered
                 ],
+                clear_inflight_key=batch_inflight_key,
             )
 
     summary = {
@@ -7060,9 +7092,23 @@ def _hook_state_lock(state_dir: Path, timeout_s: float = 2.0):
             f.close()
 
 
-def _record_compact_gate_completion(
+def _prune_inflight(inflight: Any, ts_now: float) -> dict[str, dict[str, Any]]:
+    if not isinstance(inflight, dict):
+        return {}
+    kept: dict[str, dict[str, Any]] = {}
+    for k, v in inflight.items():
+        if not isinstance(v, dict):
+            continue
+        started = float(v.get("started_epoch") or 0.0)
+        if 0.0 <= (ts_now - started) <= DEFAULT_COMPACT_GATE_INFLIGHT_TTL_SECONDS:
+            kept[str(k)] = v
+    return kept
+
+
+def _record_compact_gate_inflight(
     state_dir: Path,
     *,
+    inflight_key: str,
     runs: list[dict[str, Any]],
     conversation_id: str | None = None,
     now_epoch: float | None = None,
@@ -7079,6 +7125,49 @@ def _record_compact_gate_completion(
                 loaded = json.loads(marker_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     existing = loaded
+        inflight = _prune_inflight(existing.get("inflight"), ts)
+        inflight[inflight_key] = {
+            "started_epoch": ts,
+            "started_at": now_iso(),
+            "runs": list(runs)[:8],
+        }
+        marker = {
+            "conversation_id": conv_id,
+            "pending": bool(existing.get("pending")),
+            "completed_epoch": existing.get("completed_epoch"),
+            "completed_at": existing.get("completed_at"),
+            "runs": list(existing.get("runs") or []) if existing.get("pending") else [],
+            "inflight": inflight,
+            "last_gated_planner_step": existing.get("last_gated_planner_step"),
+            "last_gated_epoch": existing.get("last_gated_epoch"),
+        }
+        atomic_write_json(marker_path, marker)
+    return True
+
+
+def _record_compact_gate_completion(
+    state_dir: Path,
+    *,
+    runs: list[dict[str, Any]],
+    conversation_id: str | None = None,
+    now_epoch: float | None = None,
+    clear_inflight_key: str | None = None,
+) -> bool:
+    conv_id = (conversation_id if conversation_id is not None else os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not conv_id:
+        return False
+    ts = float(now_epoch if now_epoch is not None else time.time())
+    marker_path = _compact_gate_marker_path(state_dir, conv_id)
+    with _hook_state_lock(state_dir):
+        existing: dict[str, Any] = {}
+        if marker_path.is_file():
+            with contextlib.suppress(Exception):
+                loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        inflight = _prune_inflight(existing.get("inflight"), ts)
+        if clear_inflight_key:
+            inflight.pop(clear_inflight_key, None)
         prev_runs = list(existing.get("runs") or []) if existing.get("pending") else []
         merged_runs = (prev_runs + list(runs))[-8:]
         marker = {
@@ -7087,6 +7176,7 @@ def _record_compact_gate_completion(
             "completed_epoch": ts,
             "completed_at": now_iso(),
             "runs": merged_runs,
+            "inflight": inflight,
             "last_gated_planner_step": existing.get("last_gated_planner_step"),
             "last_gated_epoch": existing.get("last_gated_epoch"),
         }
@@ -7191,18 +7281,33 @@ def evaluate_compact_gate(
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
         except Exception:
             return {}
-        if not isinstance(marker, dict) or not marker.get("pending"):
+        if not isinstance(marker, dict):
             return {}
 
-        # Consume pending flag immediately (strictly one-shot per completion).
+        inflight = _prune_inflight(marker.get("inflight"), ts_now)
+        has_pending = bool(marker.get("pending"))
+        has_inflight = bool(inflight)
+        if not has_pending and not has_inflight:
+            return {}
+
         completed_epoch = float(marker.get("completed_epoch") or 0.0)
+        pending_fresh = has_pending and (ts_now - completed_epoch) <= DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS
         runs = list(marker.get("runs") or [])
         last_gated_step = marker.get("last_gated_planner_step")
-        marker["pending"] = False
+
+        if has_pending:
+            # Consume pending flag immediately (strictly one-shot per completion).
+            marker["pending"] = False
+        marker["inflight"] = inflight
         atomic_write_json(marker_path, marker)
 
-        if (ts_now - completed_epoch) > DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS:
+        if not pending_fresh and not has_inflight:
             return {}
+
+        # Gather active run references from completed runs or still-inflight runs.
+        if not runs and has_inflight:
+            for item in inflight.values():
+                runs.extend(list(item.get("runs") or []))
 
         tr_raw = payload.get("transcriptPath")
         if not tr_raw:
@@ -7222,9 +7327,8 @@ def evaluate_compact_gate(
         if elapsed_s < 0:
             return {}
 
-        # Deduplicate across multiple parallel subagents finishing before user responds:
-        # silently pause subsequent wakeups for the exact same planner step (zero duplicate alerts,
-        # and protects the cold main model from waking up prematurely).
+        # Deduplicate across multiple parallel subagents (or inflight timeout + later completion)
+        # before user responds: silently pause subsequent wakeups for the exact same planner step.
         if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
             return {"terminationBehavior": "terminate"}
 
@@ -7241,8 +7345,9 @@ def evaluate_compact_gate(
                 if isinstance(r, dict) and r.get("run_id")
             ]
             ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+            trigger_label = "returned" if pending_fresh else "still running (timeout wakeup)"
             msg = (
-                f"[codex-subagent] Codex subagent returned after {mins:.1f} min while context is "
+                f"[codex-subagent] Codex subagent {trigger_label} after {mins:.1f} min while context is "
                 f"~{ctx_k:.0f}k tokens (gate: >{int(threshold_seconds)}s & >={threshold_tokens // 1000}k). "
                 "Paused before main-model cold read. Recommended: switch to Flash -> run /compact -> "
                 "switch back -> reply '继续'. Or reply '继续' directly to proceed without compacting."
