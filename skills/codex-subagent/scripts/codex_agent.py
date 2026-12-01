@@ -7204,9 +7204,50 @@ def _parse_iso_utc_epoch(raw: Any) -> float | None:
         return None
 
 
+def _extract_payload_last_user_input(payload: dict[str, Any]) -> tuple[bool, str | None]:
+    """Return (present, text) for payload['lastUserInput'] without coercing absence to ''."""
+    if "lastUserInput" in payload and payload.get("lastUserInput") is not None:
+        return True, str(payload.get("lastUserInput"))
+    return False, None
+
+
+def _extract_payload_user_input_id(payload: dict[str, Any]) -> str | None:
+    """Return optional host-provided user message ID / event sequence if present."""
+    for key in ("lastUserInputId", "userMessageId", "lastUserMessageId", "lastUserEventSeq"):
+        if key in payload and payload.get(key) is not None:
+            val = str(payload.get(key)).strip()
+            if val:
+                return val
+    return None
+
+
+def _build_still_paused_response(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    run_refs = [
+        f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
+        for r in runs[-4:]
+        if isinstance(r, dict) and r.get("run_id")
+    ]
+    ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+    short_msg = (
+        "[codex-subagent] Still paused before cold read (waiting for /compact or '继续')."
+        f"{ref_suffix}"
+    )
+    return {
+        "injectSteps": [{"errorMessage": {"userMessage": short_msg}}],
+        "terminationBehavior": "terminate",
+    }
+
+
 def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any]:
-    """Read tail of transcript.jsonl to extract latest PLANNER_RESPONSE before wakeup."""
+    """Scan transcript.jsonl backwards in chunks to classify state since last PLANNER_RESPONSE.
+
+    Classifies outcome into three explicit statuses:
+      - ``observed_user_action``: saw CHECKPOINT or USER_INPUT/USER_EXPLICIT after last planner step
+      - ``planner_found``: located the latest PLANNER_RESPONSE with timestamp and token usage
+      - ``insufficient_evidence``: missing/unreadable transcript or no anchor within scan budget
+    """
     info: dict[str, Any] = {
+        "status": "insufficient_evidence",
         "found": False,
         "compacted_since_planner": False,
         "user_input_after_planner": False,
@@ -7214,54 +7255,79 @@ def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any
         "planner_epoch": None,
         "context_tokens": 0,
     }
-    if not transcript_path.is_file():
-        return info
-
-    # Read up to last 512 KB so multi-megabyte transcripts stay <5ms.
-    max_bytes = 512 * 1024
     try:
+        if not transcript_path.is_file():
+            return info
         size = transcript_path.stat().st_size
-        with open(transcript_path, "rb") as f:
-            if size > max_bytes:
-                f.seek(size - max_bytes)
-                raw_bytes = f.read()
-                nl = raw_bytes.find(b"\n")
-                if nl != -1:
-                    raw_bytes = raw_bytes[nl + 1 :]
-            else:
-                raw_bytes = f.read()
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     except Exception:
         return info
 
-    for line in reversed(lines):
-        line_s = line.strip()
-        if not line_s:
-            continue
-        try:
-            obj = json.loads(line_s)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        stype = obj.get("type")
-        source = obj.get("source")
-        if stype == "CHECKPOINT":
-            info["compacted_since_planner"] = True
-            return info
-        if stype == "USER_INPUT" or source == "USER_EXPLICIT":
-            info["user_input_after_planner"] = True
-            continue
-        if stype == "PLANNER_RESPONSE":
-            inp = obj.get("input_tokens")
-            cr = obj.get("cache_read_tokens")
-            ts_ep = _parse_iso_utc_epoch(obj.get("created_at"))
-            if ts_ep is not None and (inp is not None or cr is not None):
-                info["found"] = True
-                info["planner_step"] = obj.get("step_index")
-                info["planner_epoch"] = ts_ep
-                info["context_tokens"] = int(inp or 0) + int(cr or 0)
-                return info
+    if size <= 0:
+        return info
+
+    # Fast path reads only the last 512 KiB (<5 ms); if large tool outputs push PLANNER_RESPONSE
+    # further back, progressively scan backwards in 512 KiB chunks up to 32 MiB.
+    chunk_size = 512 * 1024
+    max_scan_bytes = 32 * 1024 * 1024
+    try:
+        with open(transcript_path, "rb") as f:
+            end_pos = size
+            scanned = 0
+            trailing_partial = b""
+            while end_pos > 0 and scanned < max_scan_bytes:
+                read_len = min(chunk_size, end_pos, max_scan_bytes - scanned)
+                start_pos = end_pos - read_len
+                f.seek(start_pos)
+                buf = f.read(read_len) + trailing_partial
+                scanned += read_len
+                end_pos = start_pos
+
+                if start_pos > 0:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        trailing_partial = buf
+                        continue
+                    trailing_partial = buf[:nl]
+                    complete_bytes = buf[nl + 1 :]
+                else:
+                    trailing_partial = b""
+                    complete_bytes = buf
+
+                lines = complete_bytes.decode("utf-8", errors="replace").splitlines()
+                for line in reversed(lines):
+                    line_s = line.strip()
+                    if not line_s:
+                        continue
+                    try:
+                        obj = json.loads(line_s)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    stype = obj.get("type")
+                    source = obj.get("source")
+                    if stype == "CHECKPOINT":
+                        info["compacted_since_planner"] = True
+                        info["status"] = "observed_user_action"
+                        return info
+                    if stype == "USER_INPUT" or source == "USER_EXPLICIT":
+                        info["user_input_after_planner"] = True
+                        info["status"] = "observed_user_action"
+                        return info
+                    if stype == "PLANNER_RESPONSE":
+                        inp = obj.get("input_tokens")
+                        cr = obj.get("cache_read_tokens")
+                        ts_ep = _parse_iso_utc_epoch(obj.get("created_at"))
+                        if ts_ep is not None and (inp is not None or cr is not None):
+                            info["found"] = True
+                            info["status"] = "planner_found"
+                            info["planner_step"] = obj.get("step_index")
+                            info["planner_epoch"] = ts_ep
+                            info["context_tokens"] = int(inp or 0) + int(cr or 0)
+                            return info
+    except Exception:
+        return info
+
     return info
 
 
@@ -7297,7 +7363,9 @@ def evaluate_compact_gate(
         has_inflight = bool(inflight)
         paused_step = marker.get("paused_planner_step")
         paused_last_input = marker.get("paused_last_user_input")
-        cur_last_input = str(payload.get("lastUserInput") or "")
+        paused_last_input_id = marker.get("paused_last_user_input_id")
+        has_cur_last_input, cur_last_input = _extract_payload_last_user_input(payload)
+        cur_last_input_id = _extract_payload_user_input_id(payload)
         has_paused_latch = paused_step is not None
 
         if not has_pending and not has_inflight and not has_paused_latch:
@@ -7307,10 +7375,8 @@ def evaluate_compact_gate(
         pending_fresh = has_pending and (ts_now - completed_epoch) <= DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS
         runs = list(marker.get("runs") or [])
         last_gated_step = marker.get("last_gated_planner_step")
+        released_step = marker.get("user_released_planner_step")
 
-        if has_pending:
-            # Consume pending flag immediately (strictly one-shot per completion).
-            marker["pending"] = False
         marker["inflight"] = inflight
 
         # Gather active run references from completed, paused, or still-inflight runs.
@@ -7321,61 +7387,94 @@ def evaluate_compact_gate(
                 runs.extend(list(item.get("runs") or []))
 
         tr_raw = payload.get("transcriptPath")
-        if not tr_raw:
-            atomic_write_json(marker_path, marker)
-            return {}
-        tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
+        if tr_raw:
+            tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
+        else:
+            tr_info = {
+                "status": "insufficient_evidence",
+                "found": False,
+                "compacted_since_planner": False,
+                "user_input_after_planner": False,
+                "planner_step": None,
+                "planner_epoch": None,
+                "context_tokens": 0,
+            }
+        tr_status = tr_info["status"]
 
-        # Release the paused handbrake latch as soon as the user compacts, sends any explicit
-        # message (even if transcript flush lags slightly behind lastUserInput), or the planner advances.
-        if has_paused_latch:
+        # Compare user input signals ONLY when both calls actually provided the signal.
+        # Prefer explicit host user message ID/seq when present on both calls (handles repeated
+        # identical replies like "继续" -> "继续" even if transcript flush lags).
+        if paused_last_input_id is not None and cur_last_input_id is not None:
+            user_changed_prompt = cur_last_input_id != str(paused_last_input_id)
+        else:
             user_changed_prompt = (
                 paused_last_input is not None
+                and has_cur_last_input
+                and cur_last_input is not None
                 and cur_last_input != str(paused_last_input)
+                and not (str(paused_last_input) != "" and cur_last_input == "")
             )
-            latch_released = (
-                tr_info["compacted_since_planner"]
+
+        # Evaluate active pause latch using explicit 3-way evidence classification:
+        #   1) observed_user_action -> release latch and allow immediately
+        #   2) confirmed planner_step advanced -> release old latch and evaluate new step normally
+        #   3) still on paused_step OR insufficient_evidence -> keep pause active and block wakeup
+        if has_paused_latch:
+            observed_user_action = (
+                tr_status == "observed_user_action"
+                or tr_info["compacted_since_planner"]
                 or tr_info["user_input_after_planner"]
-                or not tr_info["found"]
-                or tr_info["planner_step"] != paused_step
                 or user_changed_prompt
             )
-            if latch_released:
+            confirmed_planner_advanced = (
+                tr_status == "planner_found"
+                and tr_info["found"]
+                and tr_info["planner_step"] is not None
+                and tr_info["planner_step"] != paused_step
+            )
+            if observed_user_action or confirmed_planner_advanced:
                 marker["paused_planner_step"] = None
                 marker["paused_last_user_input"] = None
+                marker["paused_last_user_input_id"] = None
                 marker["paused_runs"] = []
+                if observed_user_action:
+                    marker["pending"] = False
+                    marker["last_gated_planner_step"] = None
+                    marker["user_released_planner_step"] = paused_step
+                    atomic_write_json(marker_path, marker)
+                    return {}
+                marker["user_released_planner_step"] = None
+            else:
+                # Only consume `pending` when we positively confirmed we are still on paused_step;
+                # on insufficient_evidence, keep `pending` intact as well as the pause latch.
+                if tr_status == "planner_found" and has_pending:
+                    marker["pending"] = False
                 atomic_write_json(marker_path, marker)
-                # User explicitly acted (replied or compacted) -> allow this invocation immediately.
-                return {}
-            # Still paused on the exact same planner step with no user action yet: block ANY
-            # background wakeup (other Codex runs, non-Codex run_command, subagents, or timers)
-            # with a paired errorMessage + terminate so the cold main model never stealth-wakes.
-            atomic_write_json(marker_path, marker)
-            run_refs = [
-                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
-                for r in runs[-4:]
-                if isinstance(r, dict) and r.get("run_id")
-            ]
-            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
-            short_msg = (
-                "[codex-subagent] Still paused before cold read (waiting for /compact or '继续')."
-                f"{ref_suffix}"
-            )
-            return {
-                "injectSteps": [{"errorMessage": {"userMessage": short_msg}}],
-                "terminationBehavior": "terminate",
-            }
-
-        atomic_write_json(marker_path, marker)
+                return _build_still_paused_response(runs)
 
         if not pending_fresh and not has_inflight:
+            if has_pending and not pending_fresh:
+                marker["pending"] = False
+            atomic_write_json(marker_path, marker)
             return {}
 
+        # Do NOT consume `pending` when transcript context is missing/unreadable; preserve it
+        # (bounded by TTL) so a subsequent PreInvocation with valid transcript still evaluates it.
+        if tr_status == "insufficient_evidence":
+            atomic_write_json(marker_path, marker)
+            return {}
+
+        # Sufficient transcript context is now available: consume one-shot completion notification.
+        if has_pending:
+            marker["pending"] = False
+
         if (
-            tr_info["compacted_since_planner"]
+            tr_status == "observed_user_action"
+            or tr_info["compacted_since_planner"]
             or tr_info["user_input_after_planner"]
             or not tr_info["found"]
         ):
+            atomic_write_json(marker_path, marker)
             return {}
 
         planner_step = tr_info["planner_step"]
@@ -7383,33 +7482,32 @@ def evaluate_compact_gate(
         context_tokens = int(tr_info["context_tokens"])
         elapsed_s = ts_now - planner_epoch
         if elapsed_s < 0:
+            atomic_write_json(marker_path, marker)
             return {}
 
-        # Deduplicate across multiple parallel subagents (or inflight timeout + later completion)
+        if planner_step is not None and released_step is not None and planner_step == released_step:
+            atomic_write_json(marker_path, marker)
+            return {}
+
+        # Deduplicate across multiple parallel subagents (or legacy state without paused_planner_step)
         # before user responds: pause subsequent wakeups for the exact same planner step.
         # NOTE: Antigravity requires `terminationBehavior: "terminate"` to be paired with an
         # `errorMessage` step in `injectSteps` to actually halt the invocation.
         if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
-            run_refs = [
-                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
-                for r in runs[-4:]
-                if isinstance(r, dict) and r.get("run_id")
-            ]
-            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
-            short_msg = (
-                "[codex-subagent] Still paused before cold read (waiting for /compact or '继续')."
-                f"{ref_suffix}"
-            )
-            return {
-                "injectSteps": [{"errorMessage": {"userMessage": short_msg}}],
-                "terminationBehavior": "terminate",
-            }
+            marker["paused_planner_step"] = planner_step
+            marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
+            marker["paused_last_user_input_id"] = cur_last_input_id
+            marker["paused_runs"] = runs[-8:]
+            atomic_write_json(marker_path, marker)
+            return _build_still_paused_response(runs)
 
         if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
             marker["last_gated_planner_step"] = planner_step
             marker["last_gated_epoch"] = ts_now
+            marker["user_released_planner_step"] = None
             marker["paused_planner_step"] = planner_step
-            marker["paused_last_user_input"] = cur_last_input
+            marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
+            marker["paused_last_user_input_id"] = cur_last_input_id
             marker["paused_runs"] = runs[-8:]
             atomic_write_json(marker_path, marker)
 
@@ -7433,6 +7531,8 @@ def evaluate_compact_gate(
                 "injectSteps": [{"errorMessage": {"userMessage": msg}}],
                 "terminationBehavior": "terminate",
             }
+
+        atomic_write_json(marker_path, marker)
 
     return {}
 

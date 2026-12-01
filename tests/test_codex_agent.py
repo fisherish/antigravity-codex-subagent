@@ -546,6 +546,7 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         assert res_custom.get("terminationBehavior") == "terminate" and "injectSteps" in res_custom, res_custom
 
     # 9) Inflight marker survives fast WaitMsBeforeAsync=500 parallel work and catches later NotificationTimeoutSeconds wakeup!
+    payload_with_prompt = {**payload, "lastUserInput": "先跑长任务"}
     write_tr([{"step_index": 30, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 5), "input_tokens": 220000, "cache_read_tokens": 0}])
     ca._record_compact_gate_inflight(
         state_dir,
@@ -555,9 +556,9 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         now_epoch=base_epoch - 5,
     )
     # 5s later (parallel work turn): allowed, and inflight remains intact
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    assert ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch) == {}
     # 300s later (NotificationTimeoutSeconds=300 wakeup while still running): paused by gate!
-    res_timeout = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 295)
+    res_timeout = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 295)
     assert res_timeout.get("terminationBehavior") == "terminate" and "timeout wakeup" in res_timeout["injectSteps"][0]["errorMessage"]["userMessage"], res_timeout
     # Completion clears inflight and deduplicates against same planner step
     ca._record_compact_gate_completion(
@@ -567,13 +568,12 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         now_epoch=base_epoch + 320,
         clear_inflight_key="run:run-long-1",
     )
-    res_post_comp = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 321)
+    res_post_comp = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 321)
     assert res_post_comp.get("terminationBehavior") == "terminate" and "Still paused" in res_post_comp["injectSteps"][0]["errorMessage"]["userMessage"], res_post_comp
 
     # 10) Paused handbrake latch blocks unrelated NON-Codex background wakeups (pending=False, inflight={})
     # until the user explicitly replies or compacts!
-    payload_same_user = {**payload, "lastUserInput": ""}
-    res_non_codex = ca.evaluate_compact_gate(payload_same_user, state_dir=state_dir, now_epoch=base_epoch + 340)
+    res_non_codex = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 340)
     assert res_non_codex.get("terminationBehavior") == "terminate" and "Still paused" in res_non_codex["injectSteps"][0]["errorMessage"]["userMessage"], res_non_codex
 
     # User sends a new prompt ("继续") -> even before transcript.jsonl flushes USER_INPUT,
@@ -583,7 +583,159 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
     # Latch is now cleared -> normal non-Codex turn passes cleanly
     assert ca.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 350) == {}
 
-    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch vs non-Codex wakeups, multi-worker dedup, user continue, checkpoint, env overrides)")
+    # 11) >512 KiB tool output appended after pause & unreadable/missing transcript MUST NOT release pause!
+    conv_big = "conv-gate-big-tail"
+    tr_big = tmp / "transcript_big.jsonl"
+    p_big = {"conversationId": conv_big, "transcriptPath": str(tr_big), "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
+    tr_big.write_text(
+        json.dumps({"step_index": 40, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 10000, "cache_read_tokens": 230000}) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-big-1", "agent_name": "big-worker"}], conversation_id=conv_big, now_epoch=base_epoch - 1)
+    res_big_1 = ca.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch)
+    assert res_big_1.get("terminationBehavior") == "terminate", res_big_1
+
+    # Append >600 KiB of GENERIC tool output lines pushing step 40 well past the 512 KiB tail window
+    with open(tr_big, "a", encoding="utf-8") as f:
+        big_chunk = "X" * 100000
+        for idx in range(7):
+            f.write(json.dumps({"step_index": 41 + idx, "type": "GENERIC", "source": "MODEL", "content": big_chunk}) + "\n")
+    res_big_2 = ca.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch + 5)
+    assert res_big_2.get("terminationBehavior") == "terminate" and "Still paused" in res_big_2["injectSteps"][0]["errorMessage"]["userMessage"], res_big_2
+
+    # Temporarily unreadable / missing transcriptPath (insufficient_evidence) also keeps pause active!
+    p_big_missing_path = {"conversationId": conv_big, "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
+    res_big_missing = ca.evaluate_compact_gate(p_big_missing_path, state_dir=state_dir, now_epoch=base_epoch + 10)
+    assert res_big_missing.get("terminationBehavior") == "terminate" and "Still paused" in res_big_missing["injectSteps"][0]["errorMessage"]["userMessage"], res_big_missing
+
+    p_big_nonexistent = {"conversationId": conv_big, "transcriptPath": str(tmp / "does_not_exist.jsonl"), "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
+    res_big_unreadable = ca.evaluate_compact_gate(p_big_nonexistent, state_dir=state_dir, now_epoch=base_epoch + 12)
+    assert res_big_unreadable.get("terminationBehavior") == "terminate" and "Still paused" in res_big_unreadable["injectSteps"][0]["errorMessage"]["userMessage"], res_big_unreadable
+
+    # Explicit user continuation ("继续") still unlocks even if transcript is unreadable
+    p_big_user_override = {**p_big_nonexistent, "lastUserInput": "继续"}
+    assert ca.evaluate_compact_gate(p_big_user_override, state_dir=state_dir, now_epoch=base_epoch + 15) == {}
+
+    # 12) Missing or unreadable transcriptPath MUST NOT consume pending completion notification!
+    conv_nop = "conv-gate-no-path"
+    tr_nop = tmp / "transcript_nop.jsonl"
+    tr_nop.write_text(
+        json.dumps({"step_index": 50, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 250), "input_tokens": 5000, "cache_read_tokens": 240000}) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-nop-1", "agent_name": "nop-worker"}], conversation_id=conv_nop, now_epoch=base_epoch - 1)
+    # Call 1: missing transcriptPath -> allows {} without consuming pending
+    assert ca.evaluate_compact_gate({"conversationId": conv_nop, "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch) == {}
+    m_nop = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    assert m_nop["pending"] is True, m_nop
+    # Call 2: unreadable / nonexistent transcriptPath -> allows {} without consuming pending
+    assert ca.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tmp / "missing_tr.jsonl"), "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch + 1) == {}
+    m_nop2 = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    assert m_nop2["pending"] is True, m_nop2
+    # Call 3: valid transcriptPath meeting threshold -> consumes pending and triggers pause!
+    res_nop = ca.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tr_nop), "hookEventName": "PreInvocation", "lastUserInput": "跑测试"}, state_dir=state_dir, now_epoch=base_epoch + 2)
+    assert res_nop.get("terminationBehavior") == "terminate" and "run-nop-1" in res_nop["injectSteps"][0]["errorMessage"]["userMessage"], res_nop
+    m_nop3 = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    assert m_nop3["pending"] is False and m_nop3["paused_planner_step"] == 50, m_nop3
+
+    # 13) Missing lastUserInput vs same-text new message vs pure background wakeup
+    conv_inp = "conv-gate-input-edge"
+    tr_inp = tmp / "transcript_inp.jsonl"
+    tr_inp.write_text(
+        json.dumps({"step_index": 60, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 260), "input_tokens": 5000, "cache_read_tokens": 250000}) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-1", "agent_name": "inp-worker"}], conversation_id=conv_inp, now_epoch=base_epoch - 1)
+    p_inp_arm = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation", "lastUserInput": "继续", "lastUserInputId": "msg-1"}
+    res_inp_arm = ca.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch)
+    assert res_inp_arm.get("terminationBehavior") == "terminate", res_inp_arm
+
+    # Omitted lastUserInput -> MUST NOT falsely trigger user_changed_prompt!
+    p_inp_omitted = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation"}
+    assert ca.evaluate_compact_gate(p_inp_omitted, state_dir=state_dir, now_epoch=base_epoch + 2).get("terminationBehavior") == "terminate"
+    # None or empty string replacing non-empty prompt -> MUST NOT release!
+    assert ca.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": None}, state_dir=state_dir, now_epoch=base_epoch + 3).get("terminationBehavior") == "terminate"
+    assert ca.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": ""}, state_dir=state_dir, now_epoch=base_epoch + 4).get("terminationBehavior") == "terminate"
+    # Pure background wakeup with same text & same ID -> MUST stay paused!
+    assert ca.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch + 5).get("terminationBehavior") == "terminate"
+    # Same-text new message ("继续" -> "继续") distinguished by host userMessageId/lastUserInputId -> releases!
+    p_inp_same_text_new_id = {**p_inp_arm, "lastUserInputId": "msg-2"}
+    assert ca.evaluate_compact_gate(p_inp_same_text_new_id, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
+
+    # Same-text new message ("继续" -> "继续") WITHOUT host ID, distinguished by transcript USER_INPUT -> releases!
+    tr_inp.write_text(
+        json.dumps({"step_index": 65, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 260), "input_tokens": 5000, "cache_read_tokens": 250000}) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-2", "agent_name": "inp-worker-2"}], conversation_id=conv_inp, now_epoch=base_epoch + 9)
+    p_inp_noid = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation", "lastUserInput": "继续"}
+    assert ca.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 10).get("terminationBehavior") == "terminate"
+    with open(tr_inp, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"step_index": 66, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso_at(base_epoch + 15)}) + "\n")
+    assert ca.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 16) == {}
+
+    # 14) Sanitized real-world hook event sequence replay:
+    #     子任务完成 -> 定时器唤醒 -> 用户继续 (pause releases once, pending consumes once)
+    conv_replay = "conv-gate-replay"
+    tr_replay = tmp / "transcript_replay.jsonl"
+    tr_replay.write_text(
+        "\n".join([
+            json.dumps({"step_index": 79, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": iso_at(base_epoch - 250)}),
+            json.dumps({"step_index": 80, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso_at(base_epoch - 245), "input_tokens": 3100, "cache_read_tokens": 258000}),
+            json.dumps({"step_index": 81, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso_at(base_epoch - 240)}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(
+        state_dir,
+        runs=[{"run_id": "run-replay-1", "agent_name": "replay-worker"}],
+        conversation_id=conv_replay,
+        now_epoch=base_epoch - 1,
+    )
+    base_hook_payload = {
+        "artifactDirectoryPath": str(tmp / "artifacts"),
+        "conversationId": conv_replay,
+        "cwd": str(tmp),
+        "hookEventName": "PreInvocation",
+        "initialNumSteps": 82,
+        "invocationNum": 0,
+        "lastUserInput": "继续",
+        "modelName": "MODEL_PLACEHOLDER",
+        "transcriptPath": str(tr_replay),
+        "workspacePaths": [str(tmp)],
+    }
+    # Step A: Subagent completion wakeup -> consumes pending ONCE & arms pause latch
+    ev_subagent_done = ca.evaluate_compact_gate(base_hook_payload, state_dir=state_dir, now_epoch=base_epoch)
+    assert ev_subagent_done.get("terminationBehavior") == "terminate" and "run-replay-1" in ev_subagent_done["injectSteps"][0]["errorMessage"]["userMessage"], ev_subagent_done
+    st_after_a = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    assert st_after_a["pending"] is False and st_after_a["paused_planner_step"] == 80, st_after_a
+
+    # Step B: Unrelated timer wakeup (same step, no user action, even if lastUserInput omitted) -> still paused
+    ev_timer = ca.evaluate_compact_gate(
+        {k: v for k, v in base_hook_payload.items() if k != "lastUserInput"} | {"invocationNum": 1},
+        state_dir=state_dir,
+        now_epoch=base_epoch + 15,
+    )
+    assert ev_timer.get("terminationBehavior") == "terminate" and "Still paused" in ev_timer["injectSteps"][0]["errorMessage"]["userMessage"], ev_timer
+    st_after_b = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    assert st_after_b["pending"] is False and st_after_b["paused_planner_step"] == 80, st_after_b
+
+    # Step C: User replies "继续" (same text, USER_INPUT written to transcript) -> releases pause ONCE
+    with open(tr_replay, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"step_index": 82, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": iso_at(base_epoch + 30)}) + "\n")
+    ev_user_continue = ca.evaluate_compact_gate(
+        {**base_hook_payload, "initialNumSteps": 83, "invocationNum": 2},
+        state_dir=state_dir,
+        now_epoch=base_epoch + 31,
+    )
+    assert ev_user_continue == {}, ev_user_continue
+    st_after_c = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    assert st_after_c["pending"] is False and st_after_c["paused_planner_step"] is None, st_after_c
+
+    # Step D: Normal follow-up after release stays allowed
+    assert ca.evaluate_compact_gate({**base_hook_payload, "initialNumSteps": 84, "invocationNum": 3}, state_dir=state_dir, now_epoch=base_epoch + 35) == {}
+
+    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch, >512KiB tail & unreadable guard, deferred pending consumption, lastUserInput/ID edges, replay)")
 
 
 def main() -> int:
