@@ -735,7 +735,82 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
     # Step D: Normal follow-up after release stays allowed
     assert ca.evaluate_compact_gate({**base_hook_payload, "initialNumSteps": 84, "invocationNum": 3}, state_dir=state_dir, now_epoch=base_epoch + 35) == {}
 
-    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch, >512KiB tail & unreadable guard, deferred pending consumption, lastUserInput/ID edges, replay)")
+    # 15) Multi-subagent state preservation across _record_compact_gate_inflight & _record_compact_gate_completion:
+    #     (a) pause -> another task starts/finishes -> user repeats identical "继续" with new message ID (before transcript flush)
+    #     (b) user releases step -> another task starts/finishes -> same planner step wakes again without re-pausing
+    conv_multi = "conv-gate-multi-preserve"
+    tr_multi = tmp / "transcript_multi.jsonl"
+    tr_multi.write_text(
+        json.dumps({"step_index": 90, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso_at(base_epoch - 260), "input_tokens": 4000, "cache_read_tokens": 256000}) + "\n",
+        encoding="utf-8",
+    )
+    ca._record_compact_gate_completion(
+        state_dir,
+        runs=[{"run_id": "run-m1", "agent_name": "m1"}],
+        conversation_id=conv_multi,
+        now_epoch=base_epoch - 1,
+    )
+    p_multi_arm = {
+        "conversationId": conv_multi,
+        "transcriptPath": str(tr_multi),
+        "hookEventName": "PreInvocation",
+        "lastUserInput": "继续",
+        "lastUserInputId": "msg-10",
+    }
+    res_m_arm = ca.evaluate_compact_gate(p_multi_arm, state_dir=state_dir, now_epoch=base_epoch)
+    assert res_m_arm.get("terminationBehavior") == "terminate", res_m_arm
+
+    # Interleave another task starting (inflight) AND another task finishing (completion) while paused:
+    ca._record_compact_gate_inflight(
+        state_dir,
+        inflight_key="run:run-m2",
+        runs=[{"run_id": "run-m2", "agent_name": "m2"}],
+        conversation_id=conv_multi,
+        now_epoch=base_epoch + 2,
+    )
+    st_m_inflight = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert st_m_inflight["paused_last_user_input_id"] == "msg-10" and st_m_inflight["paused_planner_step"] == 90, st_m_inflight
+
+    ca._record_compact_gate_completion(
+        state_dir,
+        runs=[{"run_id": "run-m3", "agent_name": "m3"}],
+        conversation_id=conv_multi,
+        now_epoch=base_epoch + 4,
+    )
+    st_m_comp = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert st_m_comp["paused_last_user_input_id"] == "msg-10" and st_m_comp["paused_planner_step"] == 90, st_m_comp
+
+    # User sends identical text "继续" with new message ID BEFORE transcript flushes USER_INPUT -> must release!
+    p_multi_user_same_text = {**p_multi_arm, "lastUserInputId": "msg-11"}
+    assert ca.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
+    st_m_rel = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert st_m_rel["paused_planner_step"] is None and st_m_rel["user_released_planner_step"] == 90, st_m_rel
+
+    # After user release, another task starts (inflight) AND finishes (completion) before model writes next step:
+    ca._record_compact_gate_inflight(
+        state_dir,
+        inflight_key="run:run-m4",
+        runs=[{"run_id": "run-m4", "agent_name": "m4"}],
+        conversation_id=conv_multi,
+        now_epoch=base_epoch + 8,
+    )
+    st_m_rel_inf = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert st_m_rel_inf["user_released_planner_step"] == 90, st_m_rel_inf
+
+    ca._record_compact_gate_completion(
+        state_dir,
+        runs=[{"run_id": "run-m2", "agent_name": "m2"}],
+        conversation_id=conv_multi,
+        now_epoch=base_epoch + 10,
+        clear_inflight_key="run:run-m2",
+    )
+    st_m_rel_comp = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert st_m_rel_comp["user_released_planner_step"] == 90, st_m_rel_comp
+
+    # Another wakeup arrives while transcript still shows old step 90 (above threshold) -> must NOT re-pause!
+    assert ca.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 11) == {}
+
+    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch, >512KiB tail & unreadable guard, deferred pending consumption, lastUserInput/ID edges, replay, multi-worker state preservation)")
 
 
 def main() -> int:

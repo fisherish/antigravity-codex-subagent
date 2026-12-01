@@ -7131,19 +7131,22 @@ def _record_compact_gate_inflight(
             "started_at": now_iso(),
             "runs": list(runs)[:8],
         }
-        marker = {
-            "conversation_id": conv_id,
-            "pending": bool(existing.get("pending")),
-            "completed_epoch": existing.get("completed_epoch"),
-            "completed_at": existing.get("completed_at"),
-            "runs": list(existing.get("runs") or []) if existing.get("pending") else [],
-            "inflight": inflight,
-            "last_gated_planner_step": existing.get("last_gated_planner_step"),
-            "last_gated_epoch": existing.get("last_gated_epoch"),
-            "paused_planner_step": existing.get("paused_planner_step"),
-            "paused_last_user_input": existing.get("paused_last_user_input"),
-            "paused_runs": list(existing.get("paused_runs") or []),
-        }
+        # Preserve all gate-owned fields (e.g. paused_last_user_input_id,
+        # user_released_planner_step) by patching existing state in place.
+        marker = dict(existing)
+        marker["conversation_id"] = conv_id
+        marker["pending"] = bool(existing.get("pending"))
+        marker.setdefault("completed_epoch", None)
+        marker.setdefault("completed_at", None)
+        marker["runs"] = list(existing.get("runs") or []) if marker["pending"] else []
+        marker["inflight"] = inflight
+        marker.setdefault("last_gated_planner_step", None)
+        marker.setdefault("last_gated_epoch", None)
+        marker.setdefault("paused_planner_step", None)
+        marker.setdefault("paused_last_user_input", None)
+        marker.setdefault("paused_last_user_input_id", None)
+        marker.setdefault("paused_runs", [])
+        marker.setdefault("user_released_planner_step", None)
         atomic_write_json(marker_path, marker)
     return True
 
@@ -7175,19 +7178,22 @@ def _record_compact_gate_completion(
         merged_runs = (prev_runs + list(runs))[-8:]
         paused_step = existing.get("paused_planner_step")
         paused_runs = (list(existing.get("paused_runs") or []) + list(runs))[-8:] if paused_step is not None else []
-        marker = {
-            "conversation_id": conv_id,
-            "pending": True,
-            "completed_epoch": ts,
-            "completed_at": now_iso(),
-            "runs": merged_runs,
-            "inflight": inflight,
-            "last_gated_planner_step": existing.get("last_gated_planner_step"),
-            "last_gated_epoch": existing.get("last_gated_epoch"),
-            "paused_planner_step": paused_step,
-            "paused_last_user_input": existing.get("paused_last_user_input"),
-            "paused_runs": paused_runs,
-        }
+        # Preserve all gate-owned fields (e.g. paused_last_user_input_id,
+        # user_released_planner_step) by patching existing state in place.
+        marker = dict(existing)
+        marker["conversation_id"] = conv_id
+        marker["pending"] = True
+        marker["completed_epoch"] = ts
+        marker["completed_at"] = now_iso()
+        marker["runs"] = merged_runs
+        marker["inflight"] = inflight
+        marker.setdefault("last_gated_planner_step", None)
+        marker.setdefault("last_gated_epoch", None)
+        marker.setdefault("paused_planner_step", paused_step)
+        marker.setdefault("paused_last_user_input", None)
+        marker.setdefault("paused_last_user_input_id", None)
+        marker["paused_runs"] = paused_runs
+        marker.setdefault("user_released_planner_step", None)
         atomic_write_json(marker_path, marker)
     return True
 
