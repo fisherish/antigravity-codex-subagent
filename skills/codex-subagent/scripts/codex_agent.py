@@ -50,6 +50,20 @@ DEFAULT_COMPACT_GATE_TOKENS = 200_000
 DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS = 60.0
 DEFAULT_COMPACT_GATE_INFLIGHT_TTL_SECONDS = 3600.0
 DEFAULT_BATCH_MAX_PARALLEL = 4
+DEFAULT_TURN_TIMEOUT_SECONDS = 1800
+
+
+def _default_turn_timeout_seconds() -> int:
+    """Resolve default Codex turn hard timeout in seconds (0 = unlimited)."""
+    raw = os.environ.get("CODEX_SUBAGENT_DEFAULT_TIMEOUT")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = int(raw.strip())
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TURN_TIMEOUT_SECONDS
 
 DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_EFFORT = "medium"
@@ -1945,6 +1959,9 @@ def reconcile_state_locked(
         known_wt_git_dir = None
         known_wt_token = None
         known_wt_dir_id = None
+        known_ext_mode = sess.get("external_thread_mode")
+        known_adopted_tid = sess.get("adopted_thread_id")
+        known_source_orig = sess.get("source_originator")
         known_add_dirs: list[str] = []
         seen_add_keys: set[str] = set()
         known_extra_writable_roots: list[str] = []
@@ -1972,6 +1989,12 @@ def reconcile_state_locked(
                 known_wt_token = r["worktree_token"]
             if r.get("worktree_dir_id"):
                 known_wt_dir_id = r["worktree_dir_id"]
+            if r.get("external_thread_mode"):
+                known_ext_mode = r["external_thread_mode"]
+            if r.get("adopted_thread_id"):
+                known_adopted_tid = r["adopted_thread_id"]
+            if r.get("source_originator"):
+                known_source_orig = r["source_originator"]
             for ad in r.get("add_dirs") or []:
                 if ad:
                     k = canonical_path_key(ad)
@@ -2008,6 +2031,12 @@ def reconcile_state_locked(
         sess["worktree_git_dir"] = known_wt_git_dir
         sess["worktree_token"] = known_wt_token
         sess["worktree_dir_id"] = known_wt_dir_id
+        if known_ext_mode:
+            sess["external_thread_mode"] = known_ext_mode
+        if known_adopted_tid:
+            sess["adopted_thread_id"] = known_adopted_tid
+        if known_source_orig:
+            sess["source_originator"] = known_source_orig
         sess["add_dirs"] = known_add_dirs
         sess["extra_writable_roots"] = known_extra_writable_roots
         sess["last_run_id"] = latest_work["run_id"]
@@ -2427,7 +2456,7 @@ def execute_codex_turn(
     stderr_path: Path,
     report_path: Path,
     schema_kind: str,
-    timeout_s: int | None = 300,
+    timeout_s: int | None = DEFAULT_TURN_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     job = WindowsKillOnCloseJob()
     exit_code = -1
@@ -2583,13 +2612,26 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _worktree_requested(worktree: Any, worktree_dir: Any) -> bool:
+    """Return True if isolated worktree mode is requested via --worktree or --worktree-dir."""
+    return bool(worktree) or bool(str(worktree_dir or "").strip())
+
+
+def _normalize_worktree_dir(worktree_dir: Any) -> str | None:
+    s = str(worktree_dir or "").strip()
+    return s or None
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     name_err = validate_agent_name(args.name)
     if name_err:
         print(json.dumps({"error": name_err}, ensure_ascii=False))
         return 2
 
-    if getattr(args, "oneshot", False) and (args.worktree or args.worktree_dir):
+    worktree_dir = _normalize_worktree_dir(args.worktree_dir)
+    use_worktree = _worktree_requested(args.worktree, worktree_dir)
+
+    if getattr(args, "oneshot", False) and use_worktree:
         print(
             json.dumps(
                 {
@@ -2625,9 +2667,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         explicit_windows_sandbox=getattr(args, "windows_sandbox", None),
         extra_configs=args.extra_config,
     )
-    workspace_mode = "worktree" if args.worktree else "shared"
+    workspace_mode = "worktree" if use_worktree else "shared"
     worktree_branch = None
-    source_repo_cwd = str(resolve_primary_repo_root(cwd)) if args.worktree else None
+    source_repo_cwd = str(resolve_primary_repo_root(cwd)) if use_worktree else None
     exec_cwd = cwd
 
     run_id = _new_run_id()
@@ -2681,9 +2723,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 print(json.dumps(ad_conflict, ensure_ascii=False, indent=2))
                 return 3
 
-        if args.worktree:
+        if use_worktree:
             planned_wt = compute_worktree_target_path(
-                state_dir, args.name, custom_dir=args.worktree_dir
+                state_dir, args.name, custom_dir=worktree_dir
             )
             wt_target_conflict = _find_worktree_target_conflict_locked(
                 state_dir, reg, planned_wt
@@ -2693,7 +2735,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 return 3
             try:
                 exec_cwd, worktree_branch = create_managed_worktree(
-                    state_dir, cwd, args.name, custom_dir=args.worktree_dir
+                    state_dir, cwd, args.name, custom_dir=worktree_dir
                 )
             except Exception as exc:
                 print(json.dumps({"error": str(exc)}, ensure_ascii=False))
@@ -2748,7 +2790,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             "worktree_git_dir": worktree_git_dir,
             "worktree_token": worktree_token,
             "worktree_dir_id": worktree_dir_id,
-            "source_repo_cwd": source_repo_cwd if args.worktree else None,
+            "source_repo_cwd": source_repo_cwd if use_worktree else None,
             "sandbox": sandbox,
             "windows_sandbox": windows_sandbox,
             "model": model,
@@ -3549,12 +3591,279 @@ def build_adversarial_review_prompt(
     )
 
 
+_EXTERNAL_THREAD_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+VALID_ADOPT_MODES = ("fork", "resume")
+
+
+def _parse_external_thread_ref(raw: str) -> str:
+    """Parse a Codex thread URI (`codex://threads/<uuid>`) or raw UUID into a normalized lowercase UUID."""
+    s = str(raw or "").strip()
+    if s.lower().startswith("codex://threads/"):
+        s = s[len("codex://threads/") :]
+    s = s.strip().rstrip("/")
+    if not _EXTERNAL_THREAD_UUID_RE.match(s):
+        raise ValueError(
+            f"Invalid Codex thread reference {raw!r}. Expected UUID or 'codex://threads/<uuid>'."
+        )
+    return s.lower()
+
+
+def _find_local_codex_rollout(thread_id: str) -> tuple[Path | None, dict[str, Any], bool]:
+    """Locate a local Codex rollout file under CODEX_HOME/sessions (or archived_sessions).
+
+    Returns ``(rollout_path, session_meta_dict, is_archived)``.
+    """
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    tid_low = thread_id.lower()
+
+    def _search(root: Path) -> Path | None:
+        if not root.is_dir():
+            return None
+        matches: list[Path] = []
+        for p in root.rglob(f"*{tid_low}.jsonl"):
+            if p.is_file():
+                matches.append(p)
+        if not matches:
+            # Case-insensitive fallback if filename had uppercase hex
+            for p in root.rglob("*.jsonl"):
+                if p.is_file() and p.name.lower().endswith(f"{tid_low}.jsonl"):
+                    matches.append(p)
+                    break
+        if not matches:
+            return None
+        matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        return matches[0]
+
+    def _read_meta(p: Path) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                first_line = f.readline().strip()
+            if first_line:
+                obj = json.loads(first_line)
+                pl = obj.get("payload") if isinstance(obj, dict) else None
+                if isinstance(pl, dict):
+                    for k in ("id", "cwd", "originator", "source", "cli_version", "model_provider"):
+                        if pl.get(k) is not None:
+                            meta[k] = pl.get(k)
+        except Exception:
+            pass
+        return meta
+
+    active_match = _search(codex_home / "sessions")
+    if active_match is not None:
+        return active_match, _read_meta(active_match), False
+    archived_match = _search(codex_home / "archived_sessions")
+    if archived_match is not None:
+        return archived_match, _read_meta(archived_match), True
+    return None, {}, False
+
+
+def _read_optional_prompt_arg(args: argparse.Namespace) -> str | None:
+    if getattr(args, "prompt_file", None):
+        return Path(args.prompt_file).read_text(encoding="utf-8")
+    if getattr(args, "prompt", None) is not None:
+        if args.prompt == "-":
+            return sys.stdin.read()
+        return str(args.prompt)
+    return None
+
+
+def _resolve_external_thread_source(
+    raw_thread: str,
+    *,
+    skip_rollout_check: bool = False,
+) -> tuple[str | None, dict[str, Any], dict[str, Any] | None]:
+    """Parse and optionally verify an external Codex thread reference.
+
+    Returns ``(thread_id, meta, error_payload)``.
+    """
+    try:
+        thread_id = _parse_external_thread_ref(raw_thread)
+    except ValueError as exc:
+        return None, {}, {"error": "invalid_thread_ref", "detail": str(exc)}
+
+    rollout_path, meta, is_archived = _find_local_codex_rollout(thread_id)
+    if rollout_path is not None:
+        meta["rollout_path"] = str(rollout_path)
+    if not skip_rollout_check:
+        if is_archived:
+            return (
+                None,
+                meta,
+                {
+                    "error": "external_thread_archived",
+                    "thread_id": thread_id,
+                    "detail": (
+                        f"Codex thread '{thread_id}' is currently archived under archived_sessions. "
+                        "Run `codex unarchive <thread_id>` first or pass --skip-rollout-check."
+                    ),
+                },
+            )
+        if rollout_path is None:
+            return (
+                None,
+                meta,
+                {
+                    "error": "external_thread_not_found",
+                    "thread_id": thread_id,
+                    "detail": (
+                        f"Could not locate local rollout file for Codex thread '{thread_id}' under "
+                        "CODEX_HOME/sessions. Verify the thread UUID or pass --skip-rollout-check."
+                    ),
+                },
+            )
+    return thread_id, meta, None
+
+
+def _check_thread_id_idle_locked(
+    state_dir: Path,
+    reg: dict[str, Any],
+    thread_id: str,
+    *,
+    reclaim_orphan: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce the same idle-parent guard as alias-based `fork` whenever `thread_id` belongs to a managed alias."""
+    target = str(thread_id or "").strip().lower()
+    if not target:
+        return None
+    for _, sess in reg.get("sessions", {}).items():
+        if str(sess.get("session_id") or "").strip().lower() == target:
+            busy_err = _check_session_idle_locked(
+                state_dir, sess, reclaim_orphan=reclaim_orphan
+            )
+            if busy_err:
+                return busy_err
+    return None
+
+
+def _validate_adopt_options(
+    *,
+    name: str,
+    mode: Any,
+    worktree: Any,
+    worktree_dir: Any,
+    oneshot: Any,
+    has_prompt: bool,
+    thread_ref: str | None = None,
+    diff_max_chars: Any = None,
+) -> tuple[str, bool, str | None, dict[str, Any] | None]:
+    """Validate adopt mode and option combinations shared by CLI (`cmd_adopt`) and `batch`.
+
+    Returns ``(normalized_mode, use_worktree, normalized_worktree_dir, error_payload_or_none)``.
+    """
+    name_err = validate_agent_name(name)
+    if name_err:
+        return "fork", False, None, {"error": name_err}
+
+    norm_mode = str(mode if mode is not None else "fork").strip().lower() or "fork"
+    if norm_mode not in VALID_ADOPT_MODES:
+        return norm_mode, False, None, {"error": f"invalid adopt mode: {norm_mode!r}"}
+
+    norm_wt_dir = _normalize_worktree_dir(worktree_dir)
+    use_worktree = _worktree_requested(worktree, norm_wt_dir)
+
+    if bool(oneshot) and use_worktree:
+        return (
+            norm_mode,
+            use_worktree,
+            norm_wt_dir,
+            {
+                "error": "oneshot_disallows_worktree",
+                "detail": "--oneshot cannot be combined with --worktree/--worktree-dir.",
+            },
+        )
+
+    if norm_mode == "resume" and use_worktree:
+        return (
+            norm_mode,
+            use_worktree,
+            norm_wt_dir,
+            {
+                "error": "adopt_resume_disallows_worktree",
+                "detail": (
+                    "--mode resume attaches to the existing thread in place and cannot create a "
+                    "new managed worktree. Use --mode fork (default) with --worktree instead."
+                ),
+            },
+        )
+
+    if norm_mode == "fork" and not has_prompt:
+        return (
+            norm_mode,
+            use_worktree,
+            norm_wt_dir,
+            {
+                "error": "adopt_fork_requires_prompt",
+                "detail": (
+                    "--mode fork requires --prompt or --prompt-file to create the forked turn. "
+                    "To register an existing thread without sending a turn yet, use --mode resume."
+                ),
+            },
+        )
+
+    if bool(oneshot) and not has_prompt:
+        return (
+            norm_mode,
+            use_worktree,
+            norm_wt_dir,
+            {
+                "error": "oneshot_requires_prompt",
+                "detail": "--oneshot requires --prompt or --prompt-file.",
+            },
+        )
+
+    if diff_max_chars is not None:
+        if isinstance(diff_max_chars, (bool, float)):
+            return norm_mode, use_worktree, norm_wt_dir, {"error": "--diff-max-chars must be an integer >= 0"}
+        try:
+            dmc = int(diff_max_chars)
+        except Exception:
+            return norm_mode, use_worktree, norm_wt_dir, {"error": "--diff-max-chars must be an integer >= 0"}
+        if dmc < 0:
+            return norm_mode, use_worktree, norm_wt_dir, {"error": "--diff-max-chars must be >= 0"}
+
+    if thread_ref is not None:
+        try:
+            _parse_external_thread_ref(thread_ref)
+        except ValueError as exc:
+            return norm_mode, use_worktree, norm_wt_dir, {"error": "invalid_thread_ref", "detail": str(exc)}
+
+    return norm_mode, use_worktree, norm_wt_dir, None
+
+
 def cmd_fork(args: argparse.Namespace) -> int:
-    """Fork an idle existing session into a new named subagent with a distinct Codex session_id."""
+    """Fork an idle managed session (or an external Codex thread via --from-thread) into a new named subagent."""
     name_err = validate_agent_name(args.new_name)
     if name_err:
         print(json.dumps({"error": name_err}, ensure_ascii=False))
         return 2
+
+    from_thread_raw = getattr(args, "from_thread", None)
+    if bool(args.source_name) == bool(from_thread_raw):
+        print(
+            json.dumps(
+                {
+                    "error": "invalid_fork_source",
+                    "detail": "Specify exactly one of positional <source_name> or --from-thread <uuid|codex://threads/uuid>.",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 2
+
+    ext_thread_id: str | None = None
+    ext_meta: dict[str, Any] = {}
+    if from_thread_raw:
+        ext_thread_id, ext_meta, ext_err = _resolve_external_thread_source(
+            from_thread_raw,
+            skip_rollout_check=bool(getattr(args, "skip_rollout_check", False)),
+        )
+        if ext_err:
+            print(json.dumps(ext_err, ensure_ascii=False, indent=2))
+            return 2
 
     state_dir = get_state_dir(args.state_dir)
     codex_exe = resolve_codex_binary(state_dir)
@@ -3565,10 +3874,12 @@ def cmd_fork(args: argparse.Namespace) -> int:
 
     with state_lock(state_dir):
         reg = reconcile_state_locked(state_dir)
-        src = reg["sessions"].get(args.source_name)
-        if not src:
-            print(json.dumps({"error": f"source agent not found: {args.source_name}"}, ensure_ascii=False))
-            return 2
+        src: dict[str, Any] | None = None
+        if args.source_name:
+            src = reg["sessions"].get(args.source_name)
+            if not src:
+                print(json.dumps({"error": f"source agent not found: {args.source_name}"}, ensure_ascii=False))
+                return 2
         target_canon = canonical_agent_key(args.new_name)
         colliding = next(
             (k for k in reg["sessions"] if canonical_agent_key(k) == target_canon),
@@ -3597,27 +3908,52 @@ def cmd_fork(args: argparse.Namespace) -> int:
             )
             return 2
 
-        busy_err = _check_session_idle_locked(state_dir, src, reclaim_orphan=False)
-        if busy_err:
-            print(json.dumps(busy_err, ensure_ascii=False, indent=2))
-            return 3
+        if src is not None:
+            busy_err = _check_session_idle_locked(state_dir, src, reclaim_orphan=False)
+            if busy_err:
+                print(json.dumps(busy_err, ensure_ascii=False, indent=2))
+                return 3
 
-        reg = reconcile_state_locked(state_dir)
-        src = reg["sessions"][args.source_name]
-        source_sid = src.get("session_id")
-        if not source_sid:
-            print(json.dumps({"error": f"source agent '{args.source_name}' has no Codex session_id"}, ensure_ascii=False))
-            return 2
+            reg = reconcile_state_locked(state_dir)
+            src = reg["sessions"][args.source_name]
+            source_sid = src.get("session_id")
+            if not source_sid:
+                print(json.dumps({"error": f"source agent '{args.source_name}' has no Codex session_id"}, ensure_ascii=False))
+                return 2
+            raw_base_cwd = args.cwd or src.get("effective_cwd") or src["cwd"]
+        else:
+            source_sid = str(ext_thread_id)
+            busy_err = _check_thread_id_idle_locked(
+                state_dir, reg, source_sid, reclaim_orphan=False
+            )
+            if busy_err:
+                print(json.dumps(busy_err, ensure_ascii=False, indent=2))
+                return 3
+            reg = reconcile_state_locked(state_dir)
+            raw_base_cwd = args.cwd or ext_meta.get("cwd")
+            if not raw_base_cwd:
+                print(
+                    json.dumps(
+                        {
+                            "error": "missing_target_cwd",
+                            "detail": "External thread has no recorded cwd; pass --cwd explicitly.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
 
-        base_cwd = Path(args.cwd).resolve() if args.cwd else Path(src.get("effective_cwd") or src["cwd"]).resolve()
+        base_cwd = Path(str(raw_base_cwd)).resolve()
         if not base_cwd.is_dir():
             print(json.dumps({"error": f"target cwd does not exist: {base_cwd}"}, ensure_ascii=False))
             return 2
 
-        workspace_mode = "worktree" if args.worktree else "shared"
+        worktree_dir = _normalize_worktree_dir(args.worktree_dir)
+        use_worktree = _worktree_requested(args.worktree, worktree_dir)
+        workspace_mode = "worktree" if use_worktree else "shared"
         worktree_branch = None
         # Anchor worktree cleanup to the canonical primary repo root (NEVER another linked worktree)
-        source_repo_cwd = str(resolve_primary_repo_root(base_cwd)) if args.worktree else None
+        source_repo_cwd = str(resolve_primary_repo_root(base_cwd)) if use_worktree else None
         exec_cwd = base_cwd
 
         wt_base_conflict = _find_closing_worktree_conflict_locked(state_dir, base_cwd)
@@ -3631,9 +3967,9 @@ def cmd_fork(args: argparse.Namespace) -> int:
                 print(json.dumps(wr_conflict, ensure_ascii=False, indent=2))
                 return 3
 
-        if args.worktree:
+        if use_worktree:
             planned_wt = compute_worktree_target_path(
-                state_dir, args.new_name, custom_dir=args.worktree_dir
+                state_dir, args.new_name, custom_dir=worktree_dir
             )
             wt_target_conflict = _find_worktree_target_conflict_locked(
                 state_dir, reg, planned_wt
@@ -3643,7 +3979,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
                 return 3
             try:
                 exec_cwd, worktree_branch = create_managed_worktree(
-                    state_dir, base_cwd, args.new_name, custom_dir=args.worktree_dir
+                    state_dir, base_cwd, args.new_name, custom_dir=worktree_dir
                 )
             except Exception as exc:
                 print(json.dumps({"error": str(exc)}, ensure_ascii=False))
@@ -3656,9 +3992,10 @@ def cmd_fork(args: argparse.Namespace) -> int:
             worktree_dir_id = None
 
         baseline = capture_workspace_baseline(exec_cwd)
-        model = args.model or src.get("model") or DEFAULT_MODEL
-        effort = args.effort or src.get("effort") or DEFAULT_EFFORT
-        role = args.role or src.get("role") or "worker"
+        src_map = src or {}
+        model = args.model or src_map.get("model") or DEFAULT_MODEL
+        effort = args.effort or src_map.get("effort") or DEFAULT_EFFORT
+        role = args.role or src_map.get("role") or "worker"
         turn = 1
 
         agent_log_dir.mkdir(parents=True, exist_ok=False)
@@ -3681,8 +4018,11 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "kind": "fork",
             "schema_kind": "exec",
             "agent_name": args.new_name,
-            "forked_from": args.source_name,
+            "forked_from": args.source_name or f"thread:{source_sid}",
             "source_session_id": source_sid,
+            "adopted_thread_id": ext_thread_id,
+            "external_thread_mode": "fork" if ext_thread_id else None,
+            "source_originator": ext_meta.get("originator") if ext_thread_id else None,
             "role": role,
             "turn": turn,
             "state": "running",
@@ -3703,11 +4043,11 @@ def cmd_fork(args: argparse.Namespace) -> int:
             "worktree_token": worktree_token,
             "worktree_dir_id": worktree_dir_id,
             "source_repo_cwd": source_repo_cwd,
-            "sandbox": args.sandbox or src.get("sandbox") or "workspace-write",
+            "sandbox": args.sandbox or src_map.get("sandbox") or "workspace-write",
             "windows_sandbox": _resolve_windows_sandbox(
                 args.use_user_config,
                 explicit_windows_sandbox=getattr(args, "windows_sandbox", None),
-                inherited_windows_sandbox=src.get("windows_sandbox"),
+                inherited_windows_sandbox=src_map.get("windows_sandbox"),
                 extra_configs=args.extra_config,
             ),
             "model": model,
@@ -3734,7 +4074,7 @@ def cmd_fork(args: argparse.Namespace) -> int:
 
     print(f"RUN_ID={run_id}", flush=True)
 
-    fork_sandbox = args.sandbox or src.get("sandbox") or "workspace-write"
+    fork_sandbox = args.sandbox or src_map.get("sandbox") or "workspace-write"
     cmd = [
         str(codex_exe),
         "exec",
@@ -3782,10 +4122,10 @@ def cmd_fork(args: argparse.Namespace) -> int:
         timeout_s=args.timeout,
     )
 
-    summary = {
+    summary: dict[str, Any] = {
         "run_id": final_run["run_id"],
         "agent_name": final_run["agent_name"],
-        "forked_from": args.source_name,
+        "forked_from": args.source_name or f"thread:{source_sid}",
         "source_session_id": source_sid,
         "session_id": final_run["session_id"],
         "session_id_distinct": bool(final_run["session_id"] and final_run["session_id"] != source_sid),
@@ -3802,7 +4142,437 @@ def cmd_fork(args: argparse.Namespace) -> int:
         "report": final_run["report"],
         "events_log": final_run["paths"]["events"],
     }
+    if ext_meta.get("originator"):
+        summary["source_originator"] = ext_meta.get("originator")
     _attach_inline_diff_if_requested(state_dir, args, final_run, summary)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if final_run["state"] == "completed" else 1
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    """Adopt an existing local Codex thread (e.g. from Codex Desktop) as a managed subagent.
+
+    Modes:
+      - ``fork`` (default, safe): branches the external thread into a new managed Codex session
+        without mutating the original Desktop/CLI thread. Supports ``--worktree``, ``--with-diff``,
+        and ``--oneshot``. Requires ``--prompt`` / ``--prompt-file``.
+      - ``resume`` (in-place): binds the exact external thread UUID to a managed alias.
+        Without ``--prompt``/``--prompt-file``, registers the alias immediately (0 LLM tokens) so
+        subsequent ``send``/``fork``/``inspect``/``diff``/``close`` commands manage it directly.
+        With a prompt, runs turn 1 immediately via ``codex exec resume``.
+    """
+    prompt_supplied = bool(getattr(args, "prompt_file", None)) or (
+        getattr(args, "prompt", None) is not None
+        and (args.prompt == "-" or str(args.prompt).strip() != "")
+    )
+    mode, use_worktree, worktree_dir, opt_err = _validate_adopt_options(
+        name=args.name,
+        mode=getattr(args, "mode", None),
+        worktree=args.worktree,
+        worktree_dir=args.worktree_dir,
+        oneshot=getattr(args, "oneshot", False),
+        has_prompt=prompt_supplied,
+        thread_ref=args.thread,
+        diff_max_chars=getattr(args, "diff_max_chars", None),
+    )
+    if opt_err is not None:
+        print(json.dumps(opt_err, ensure_ascii=False))
+        return 2
+
+    thread_id, ext_meta, ext_err = _resolve_external_thread_source(
+        args.thread,
+        skip_rollout_check=bool(getattr(args, "skip_rollout_check", False)),
+    )
+    if ext_err or not thread_id:
+        print(json.dumps(ext_err or {"error": "invalid_thread_ref"}, ensure_ascii=False, indent=2))
+        return 2
+
+    raw_prompt = _read_optional_prompt_arg(args)
+    has_prompt = raw_prompt is not None and raw_prompt.strip() != ""
+    mode, use_worktree, worktree_dir, opt_err = _validate_adopt_options(
+        name=args.name,
+        mode=mode,
+        worktree=args.worktree,
+        worktree_dir=worktree_dir,
+        oneshot=getattr(args, "oneshot", False),
+        has_prompt=has_prompt,
+        thread_ref=thread_id,
+        diff_max_chars=getattr(args, "diff_max_chars", None),
+    )
+    if opt_err is not None:
+        print(json.dumps(opt_err, ensure_ascii=False))
+        return 2
+
+    raw_base_cwd = args.cwd or ext_meta.get("cwd")
+    if not raw_base_cwd:
+        print(
+            json.dumps(
+                {
+                    "error": "missing_target_cwd",
+                    "detail": "External thread has no recorded cwd; pass --cwd explicitly.",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 2
+
+    base_cwd = Path(str(raw_base_cwd)).resolve()
+    if not base_cwd.is_dir():
+        print(json.dumps({"error": f"target cwd does not exist: {base_cwd}"}, ensure_ascii=False))
+        return 2
+
+    state_dir = get_state_dir(args.state_dir)
+    model = args.model or DEFAULT_MODEL
+    effort = args.effort or DEFAULT_EFFORT
+    sandbox = args.sandbox or "workspace-write"
+    role = args.role or "worker"
+    resolved_add_dirs = [str(Path(ad).resolve()) for ad in (args.add_dir or [])]
+    extra_writable_roots = _extract_extra_config_writable_roots(args.extra_config, base_cwd)
+    win_sandbox = _resolve_windows_sandbox(
+        args.use_user_config,
+        explicit_windows_sandbox=getattr(args, "windows_sandbox", None),
+        extra_configs=args.extra_config,
+    )
+
+    run_id = _new_run_id()
+    _, ctrl_ctime = get_process_identity(os.getpid())
+    workspace_mode = "worktree" if use_worktree else "shared"
+    worktree_branch = None
+    source_repo_cwd = str(resolve_primary_repo_root(base_cwd)) if use_worktree else None
+    exec_cwd = base_cwd
+
+    with state_lock(state_dir):
+        reg = reconcile_state_locked(state_dir)
+        target_canon = canonical_agent_key(args.name)
+        colliding = next(
+            (k for k in reg["sessions"] if canonical_agent_key(k) == target_canon),
+            None,
+        )
+        if colliding is not None:
+            print(
+                json.dumps(
+                    {
+                        "error": f"target agent name '{args.name}' collides with existing agent '{colliding}'"
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+
+        if mode == "resume":
+            dup_owner = next(
+                (
+                    k
+                    for k, s in reg["sessions"].items()
+                    if not s.get("archived") and str(s.get("session_id") or "").lower() == thread_id
+                ),
+                None,
+            )
+            if dup_owner is not None:
+                print(
+                    json.dumps(
+                        {
+                            "error": "external_thread_already_attached",
+                            "thread_id": thread_id,
+                            "existing_agent": dup_owner,
+                            "detail": (
+                                f"Codex thread '{thread_id}' is already managed by active agent '{dup_owner}'. "
+                                "Use `send` on that agent, `close` it first, or use --mode fork."
+                            ),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 3
+
+        busy_err = _check_thread_id_idle_locked(
+            state_dir, reg, thread_id, reclaim_orphan=False
+        )
+        if busy_err:
+            print(json.dumps(busy_err, ensure_ascii=False, indent=2))
+            return 3
+        reg = reconcile_state_locked(state_dir)
+
+        agent_log_dir = state_dir / "logs" / args.name
+        if agent_log_dir.exists():
+            print(
+                json.dumps(
+                    {
+                        "error": f"log directory already exists for target agent '{args.name}': {agent_log_dir}"
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+
+        wt_base_conflict = _find_closing_worktree_conflict_locked(state_dir, base_cwd)
+        if wt_base_conflict:
+            print(json.dumps(wt_base_conflict, ensure_ascii=False, indent=2))
+            return 3
+        for ad in resolved_add_dirs:
+            ad_conflict = _find_closing_worktree_conflict_locked(state_dir, Path(ad))
+            if ad_conflict:
+                print(json.dumps(ad_conflict, ensure_ascii=False, indent=2))
+                return 3
+        for wr in extra_writable_roots:
+            wr_conflict = _find_closing_worktree_conflict_locked(state_dir, Path(wr))
+            if wr_conflict:
+                print(json.dumps(wr_conflict, ensure_ascii=False, indent=2))
+                return 3
+
+        if use_worktree:
+            planned_wt = compute_worktree_target_path(
+                state_dir, args.name, custom_dir=worktree_dir
+            )
+            wt_target_conflict = _find_worktree_target_conflict_locked(
+                state_dir, reg, planned_wt
+            )
+            if wt_target_conflict:
+                print(json.dumps(wt_target_conflict, ensure_ascii=False, indent=2))
+                return 3
+            try:
+                exec_cwd, worktree_branch = create_managed_worktree(
+                    state_dir, base_cwd, args.name, custom_dir=worktree_dir
+                )
+            except Exception as exc:
+                print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                return 2
+            worktree_git_dir, worktree_token = stamp_worktree_owner_token(exec_cwd, args.name)
+            worktree_dir_id = get_dir_identity(exec_cwd)
+        else:
+            worktree_git_dir = None
+            worktree_token = None
+            worktree_dir_id = None
+
+        baseline = capture_workspace_baseline(exec_cwd)
+        agent_log_dir.mkdir(parents=True, exist_ok=False)
+
+        # Registration-only resume adopt (no prompt -> 0 LLM calls, ready for send/fork/inspect/diff)
+        if mode == "resume" and not has_prompt:
+            ts_now_iso = now_iso()
+            run_record: dict[str, Any] = {
+                "run_id": run_id,
+                "kind": "adopt",
+                "schema_kind": "adopt",
+                "agent_name": args.name,
+                "adopted_thread_id": thread_id,
+                "source_session_id": thread_id,
+                "external_thread_mode": "resume",
+                "source_originator": ext_meta.get("originator"),
+                "role": role,
+                "turn": 0,
+                "state": "completed",
+                "started_at": ts_now_iso,
+                "finished_at": ts_now_iso,
+                "controller_pid": os.getpid(),
+                "controller_ctime": ctrl_ctime,
+                "child_pid": None,
+                "child_ctime": None,
+                "job_object_assigned": False,
+                "orphan_child_alive": False,
+                "cwd": str(base_cwd),
+                "effective_cwd": str(exec_cwd),
+                "add_dirs": resolved_add_dirs,
+                "extra_writable_roots": extra_writable_roots,
+                "workspace_mode": workspace_mode,
+                "worktree_branch": None,
+                "worktree_git_dir": None,
+                "worktree_token": None,
+                "worktree_dir_id": None,
+                "source_repo_cwd": None,
+                "sandbox": sandbox,
+                "windows_sandbox": win_sandbox,
+                "model": model,
+                "effort": effort,
+                "baseline": baseline,
+                "session_id": thread_id,
+                "exit_code": 0,
+                "tokens_used": 0,
+                "token_breakdown": {},
+                "report_exists": False,
+                "report_valid": True,
+                "report": None,
+                "error_reason": None,
+                "paths": {},
+            }
+            run_path = state_dir / "runs" / f"{run_id}.json"
+            atomic_write_json(run_path, run_record)
+            reconcile_state_locked(state_dir)
+
+            print(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "agent_name": args.name,
+                        "adopt_mode": "resume",
+                        "registered_only": True,
+                        "adopted_thread_id": thread_id,
+                        "session_id": thread_id,
+                        "source_originator": ext_meta.get("originator"),
+                        "effective_cwd": str(exec_cwd),
+                        "model": model,
+                        "effort": effort,
+                        "sandbox": sandbox,
+                        "state": "completed",
+                        "hint": (
+                            f"External thread registered as '{args.name}'. Use `send {args.name}`, "
+                            f"`fork {args.name} --new-name ...`, `inspect {args.name}`, `diff {args.name}`, "
+                            f"or `close {args.name}`."
+                        ),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        turn = 1
+        prompt_path = agent_log_dir / f"turn-{turn:03d}.prompt.txt"
+        events_path = agent_log_dir / f"turn-{turn:03d}.events.jsonl"
+        stderr_path = agent_log_dir / f"turn-{turn:03d}.stderr.log"
+        report_path = agent_log_dir / f"turn-{turn:03d}.report.json"
+
+        full_prompt = build_exec_contract_prompt(
+            role=role,
+            cwd=exec_cwd,
+            workspace_mode=workspace_mode,
+            user_prompt=str(raw_prompt),
+            is_resume=True,
+        )
+        atomic_write_text(prompt_path, full_prompt)
+
+        run_record = {
+            "run_id": run_id,
+            "kind": f"adopt_{mode}",
+            "schema_kind": "exec",
+            "agent_name": args.name,
+            "adopted_thread_id": thread_id,
+            "source_session_id": thread_id,
+            "external_thread_mode": mode,
+            "source_originator": ext_meta.get("originator"),
+            "role": role,
+            "turn": turn,
+            "state": "running",
+            "started_at": now_iso(),
+            "finished_at": None,
+            "controller_pid": os.getpid(),
+            "controller_ctime": ctrl_ctime,
+            "child_pid": None,
+            "child_ctime": None,
+            "job_object_assigned": False,
+            "orphan_child_alive": False,
+            "cwd": str(base_cwd),
+            "effective_cwd": str(exec_cwd),
+            "add_dirs": resolved_add_dirs,
+            "extra_writable_roots": extra_writable_roots,
+            "workspace_mode": workspace_mode,
+            "worktree_branch": worktree_branch,
+            "worktree_git_dir": worktree_git_dir,
+            "worktree_token": worktree_token,
+            "worktree_dir_id": worktree_dir_id,
+            "source_repo_cwd": source_repo_cwd,
+            "sandbox": sandbox,
+            "windows_sandbox": win_sandbox,
+            "model": model,
+            "effort": effort,
+            "baseline": baseline,
+            "session_id": thread_id if mode == "resume" else None,
+            "exit_code": None,
+            "tokens_used": 0,
+            "token_breakdown": {},
+            "report_exists": False,
+            "report_valid": False,
+            "report": None,
+            "error_reason": None,
+            "paths": {
+                "prompt": str(prompt_path),
+                "events": str(events_path),
+                "stderr": str(stderr_path),
+                "report": str(report_path),
+            },
+        }
+        run_path = state_dir / "runs" / f"{run_id}.json"
+        atomic_write_json(run_path, run_record)
+        reconcile_state_locked(state_dir)
+
+    codex_exe = resolve_codex_binary(state_dir)
+    print(f"RUN_ID={run_id}", flush=True)
+
+    cmd: list[str] = [str(codex_exe), "exec"]
+    for ad in resolved_add_dirs:
+        cmd.extend(["--add-dir", ad])
+    cmd.extend(
+        [
+            "fork" if mode == "fork" else "resume",
+            "--json",
+            "-m",
+            model,
+            "-c",
+            f'model_reasoning_effort="{effort}"',
+            "-c",
+            f'sandbox_mode="{sandbox}"',
+            "--output-schema",
+            str(REPORT_SCHEMA_PATH),
+            "-o",
+            str(report_path),
+        ]
+    )
+    if args.skip_git_check or not baseline["is_git_repo"]:
+        cmd.append("--skip-git-repo-check")
+    _append_clean_config_flags(
+        cmd,
+        args.use_user_config,
+        windows_sandbox=win_sandbox,
+        skip_windows_sandbox=_extra_config_overrides_windows_sandbox(args.extra_config),
+    )
+    for img in args.image or []:
+        cmd.extend(["-i", str(Path(img).resolve())])
+    for cfg in args.extra_config or []:
+        cmd.extend(["-c", cfg])
+    cmd.extend([thread_id, "-"])
+
+    final_run = execute_codex_turn(
+        state_dir=state_dir,
+        codex_exe=codex_exe,
+        run_id=run_id,
+        run_path=run_path,
+        run_record=run_record,
+        cmd=cmd,
+        exec_cwd=exec_cwd,
+        stdin_prompt=full_prompt,
+        events_path=events_path,
+        stderr_path=stderr_path,
+        report_path=report_path,
+        schema_kind="exec",
+        timeout_s=args.timeout,
+    )
+
+    summary = {
+        "run_id": final_run["run_id"],
+        "agent_name": final_run["agent_name"],
+        "adopt_mode": mode,
+        "adopted_thread_id": thread_id,
+        "source_session_id": thread_id,
+        "session_id": final_run["session_id"],
+        "session_id_distinct": bool(final_run["session_id"] and final_run["session_id"] != thread_id),
+        "source_originator": ext_meta.get("originator"),
+        "turn": final_run["turn"],
+        "state": final_run["state"],
+        "effective_cwd": final_run["effective_cwd"],
+        "worktree_branch": final_run.get("worktree_branch"),
+        "model": final_run["model"],
+        "effort": final_run["effort"],
+        "exit_code": final_run["exit_code"],
+        "tokens_used": final_run["tokens_used"],
+        "report_valid": final_run["report_valid"],
+        "error_reason": final_run["error_reason"],
+        "report": final_run["report"],
+        "events_log": final_run["paths"]["events"],
+    }
+    _attach_inline_diff_if_requested(state_dir, args, final_run, summary)
+    if getattr(args, "oneshot", False):
+        _apply_oneshot_close_if_eligible(args, final_run, summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if final_run["state"] == "completed" else 1
 
@@ -4490,6 +5260,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             return 3
 
         session_id = sess.get("session_id")
+        external_thread_mode = sess.get("external_thread_mode")
         workspace_mode = sess.get("workspace_mode")
         effective_cwd = sess.get("effective_cwd")
         source_repo_cwd = sess.get("source_repo_cwd")
@@ -5031,6 +5802,7 @@ def cmd_close(args: argparse.Namespace) -> int:
     codex_archived_by_this_run = False
     codex_already_archived = False
     codex_archive_attempted = False
+    codex_archive_skipped_reason: str | None = None
     codex_pre_archived = False
     worktree_removed = False
     worktree_unlock_attempted = False
@@ -5046,8 +5818,17 @@ def cmd_close(args: argparse.Namespace) -> int:
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
 
-        # Phase 2: Reversible external op (`codex archive`) BEFORE irreversible worktree removal
-        if args.archive_codex and session_id:
+        # Phase 2: Reversible external op (`codex archive`) BEFORE irreversible worktree removal.
+        # Protect external threads attached in-place (`external_thread_mode == "resume"`) from
+        # accidental archival unless --force-archive-external is explicitly passed.
+        if (
+            args.archive_codex
+            and session_id
+            and external_thread_mode == "resume"
+            and not getattr(args, "force_archive_external", False)
+        ):
+            codex_archive_skipped_reason = "external_resume_thread_protected"
+        elif args.archive_codex and session_id:
             codex_pre_archived = _is_codex_session_already_archived(session_id)
             codex_archive_attempted = True
             _update_close_run(external_mutations_started=True, phase="archiving_codex")
@@ -6217,23 +6998,20 @@ def cmd_close(args: argparse.Namespace) -> int:
         )
         raise
 
-    print(
-        json.dumps(
-            {
-                "agent_name": args.name,
-                "close_run_id": close_run_id,
-                "status": "archived",
-                "session_id": session_id,
-                "codex_archived": codex_archived,
-                "worktree_removed": worktree_removed,
-                "worktree_force_used": force_remove_wt,
-                "primary_repo_cwd": str(primary_repo_p) if primary_repo_p else None,
-                "unmerged_commits_on_branch": unmerged_commits,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    close_receipt: dict[str, Any] = {
+        "agent_name": args.name,
+        "close_run_id": close_run_id,
+        "status": "archived",
+        "session_id": session_id,
+        "codex_archived": codex_archived,
+        "worktree_removed": worktree_removed,
+        "worktree_force_used": force_remove_wt,
+        "primary_repo_cwd": str(primary_repo_p) if primary_repo_p else None,
+        "unmerged_commits_on_branch": unmerged_commits,
+    }
+    if codex_archive_skipped_reason:
+        close_receipt["codex_archive_skipped_reason"] = codex_archive_skipped_reason
+    print(json.dumps(close_receipt, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -6633,7 +7411,44 @@ def cmd_update(args: argparse.Namespace) -> int:
 # Multi-Subagent Unified Batch Orchestrator (`batch`)
 # ---------------------------------------------------------------------------
 
-VALID_BATCH_ACTIONS = ("spawn", "send", "fork", "review")
+VALID_BATCH_ACTIONS = ("spawn", "send", "fork", "adopt", "review")
+
+
+def _parse_batch_non_negative_int(
+    value: Any,
+    *,
+    field_name: str,
+    job_desc: str,
+) -> int:
+    """Validate integer >= 0 options (such as timeout and diff_max_chars) during batch precheck."""
+    if isinstance(value, (bool, float)):
+        raise ValueError(f"{job_desc}: {field_name} must be an integer >= 0 (got {value!r})")
+    try:
+        ival = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{job_desc}: {field_name} must be an integer >= 0 (got {value!r})") from exc
+    if ival < 0:
+        raise ValueError(f"{job_desc}: {field_name} must be >= 0 (got {ival})")
+    return ival
+
+
+def _validate_batch_prompt_file(
+    prompt_file: str,
+    *,
+    job_desc: str,
+    require_non_empty: bool,
+) -> str:
+    """Read and validate a batch job's prompt_file once during precheck so execution uses an immutable snapshot."""
+    pf_path = Path(prompt_file)
+    if not pf_path.is_file():
+        raise ValueError(f"{job_desc}: prompt_file not found or not a file: {prompt_file}")
+    try:
+        content = pf_path.read_text(encoding="utf-8")
+    except Exception as exc:
+        raise ValueError(f"{job_desc}: unable to read prompt_file {prompt_file!r}: {exc}") from exc
+    if require_non_empty and not content.strip():
+        raise ValueError(f"{job_desc}: prompt_file is empty or whitespace-only: {prompt_file}")
+    return content
 
 
 def _build_batch_child_cmd(
@@ -6670,10 +7485,16 @@ def _build_batch_child_cmd(
             cmd.extend(["--sandbox", str(job["sandbox"])])
         if job.get("windows_sandbox"):
             cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
-        if job.get("worktree"):
+        wt_dir = _normalize_worktree_dir(job.get("worktree_dir"))
+        use_wt = _worktree_requested(job.get("worktree"), wt_dir)
+        if job.get("oneshot") and use_wt:
+            raise ValueError(
+                f"batch spawn job {name!r}: oneshot_disallows_worktree (--oneshot cannot be combined with worktree/worktree_dir)"
+            )
+        if use_wt:
             cmd.append("--worktree")
-        if job.get("worktree_dir"):
-            cmd.extend(["--worktree-dir", str(job["worktree_dir"])])
+        if wt_dir:
+            cmd.extend(["--worktree-dir", wt_dir])
         if job.get("skip_git_check"):
             cmd.append("--skip-git-check")
         if job.get("search"):
@@ -6687,15 +7508,27 @@ def _build_batch_child_cmd(
         if job.get("use_user_config"):
             cmd.append("--use-user-config")
         if job.get("timeout") is not None:
-            cmd.extend(["--timeout", str(int(job["timeout"]))])
+            timeout_val = _parse_batch_non_negative_int(
+                job["timeout"], field_name="timeout", job_desc=f"batch spawn job {name!r}"
+            )
+            cmd.extend(["--timeout", str(timeout_val)])
         if job.get("with_diff"):
             cmd.append("--with-diff")
         if job.get("diff_max_chars") is not None:
-            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
+            dmc_val = _parse_batch_non_negative_int(
+                job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch spawn job {name!r}"
+            )
+            cmd.extend(["--diff-max-chars", str(dmc_val)])
         if job.get("oneshot"):
             cmd.append("--oneshot")
-        if job.get("prompt_file"):
-            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+        prompt_file = str(job.get("prompt_file") or "").strip()
+        if prompt_file:
+            prompt_text = _validate_batch_prompt_file(
+                prompt_file,
+                job_desc=f"batch spawn job {name!r}",
+                require_non_empty=True,
+            )
+            cmd.extend(["--prompt", "-"])
         else:
             prompt_text = str(job.get("prompt") or "")
             if not prompt_text.strip():
@@ -6723,15 +7556,27 @@ def _build_batch_child_cmd(
         if job.get("windows_sandbox"):
             cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
         if job.get("timeout") is not None:
-            cmd.extend(["--timeout", str(int(job["timeout"]))])
+            timeout_val = _parse_batch_non_negative_int(
+                job["timeout"], field_name="timeout", job_desc=f"batch send job {name!r}"
+            )
+            cmd.extend(["--timeout", str(timeout_val)])
         if job.get("with_diff"):
             cmd.append("--with-diff")
         if job.get("diff_max_chars") is not None:
-            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
+            dmc_val = _parse_batch_non_negative_int(
+                job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch send job {name!r}"
+            )
+            cmd.extend(["--diff-max-chars", str(dmc_val)])
         if job.get("reclaim_orphan"):
             cmd.append("--reclaim-orphan")
-        if job.get("prompt_file"):
-            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+        prompt_file = str(job.get("prompt_file") or "").strip()
+        if prompt_file:
+            prompt_text = _validate_batch_prompt_file(
+                prompt_file,
+                job_desc=f"batch send job {name!r}",
+                require_non_empty=True,
+            )
+            cmd.extend(["--prompt", "-"])
         else:
             prompt_text = str(job.get("prompt") or "")
             if not prompt_text.strip():
@@ -6740,19 +7585,31 @@ def _build_batch_child_cmd(
 
     elif action == "fork":
         source_name = str(job.get("source_name") or job.get("name") or "").strip()
+        from_thread = str(job.get("from_thread") or "").strip()
         new_name = str(job.get("new_name") or "").strip()
-        if not source_name or not new_name:
-            raise ValueError("batch fork job requires 'source_name' (or 'name') and 'new_name'")
+        if not new_name or (bool(source_name) == bool(from_thread)):
+            raise ValueError(
+                "batch fork job requires 'new_name' and exactly one of 'source_name' (or 'name') or 'from_thread'"
+            )
         label = new_name
-        cmd.extend([source_name, "--new-name", new_name])
+        if source_name:
+            cmd.append(source_name)
+        else:
+            _parse_external_thread_ref(from_thread)
+            cmd.extend(["--from-thread", from_thread])
+        cmd.extend(["--new-name", new_name])
+        if job.get("skip_rollout_check"):
+            cmd.append("--skip-rollout-check")
         if job.get("role"):
             cmd.extend(["--role", str(job["role"])])
         if job.get("cwd"):
             cmd.extend(["--cwd", str(job["cwd"])])
-        if job.get("worktree"):
+        wt_dir = _normalize_worktree_dir(job.get("worktree_dir"))
+        use_wt = _worktree_requested(job.get("worktree"), wt_dir)
+        if use_wt:
             cmd.append("--worktree")
-        if job.get("worktree_dir"):
-            cmd.extend(["--worktree-dir", str(job["worktree_dir"])])
+        if wt_dir:
+            cmd.extend(["--worktree-dir", wt_dir])
         if job.get("model"):
             cmd.extend(["--model", str(job["model"])])
         if job.get("effort"):
@@ -6770,17 +7627,109 @@ def _build_batch_child_cmd(
         if job.get("use_user_config"):
             cmd.append("--use-user-config")
         if job.get("timeout") is not None:
-            cmd.extend(["--timeout", str(int(job["timeout"]))])
+            timeout_val = _parse_batch_non_negative_int(
+                job["timeout"], field_name="timeout", job_desc=f"batch fork job {new_name!r}"
+            )
+            cmd.extend(["--timeout", str(timeout_val)])
         if job.get("with_diff"):
             cmd.append("--with-diff")
         if job.get("diff_max_chars") is not None:
-            cmd.extend(["--diff-max-chars", str(int(job["diff_max_chars"]))])
-        if job.get("prompt_file"):
-            cmd.extend(["--prompt-file", str(job["prompt_file"])])
+            dmc_val = _parse_batch_non_negative_int(
+                job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch fork job {new_name!r}"
+            )
+            cmd.extend(["--diff-max-chars", str(dmc_val)])
+        prompt_file = str(job.get("prompt_file") or "").strip()
+        if prompt_file:
+            prompt_text = _validate_batch_prompt_file(
+                prompt_file,
+                job_desc=f"batch fork job {new_name!r}",
+                require_non_empty=True,
+            )
+            cmd.extend(["--prompt", "-"])
         else:
             prompt_text = str(job.get("prompt") or "")
             if not prompt_text.strip():
                 raise ValueError(f"batch fork job {new_name!r} requires 'prompt' or 'prompt_file'")
+            cmd.extend(["--prompt", "-"])
+
+    elif action == "adopt":
+        thread_ref = str(job.get("thread") or job.get("from_thread") or "").strip()
+        name = str(job.get("name") or "").strip()
+        if not thread_ref or not name:
+            raise ValueError("batch adopt job requires 'thread' and 'name'")
+        prompt_file = str(job.get("prompt_file") or "").strip()
+        inline_prompt = str(job.get("prompt")) if job.get("prompt") is not None else ""
+        if prompt_file:
+            resolved_prompt = _validate_batch_prompt_file(
+                prompt_file,
+                job_desc=f"batch adopt job {name!r}",
+                require_non_empty=False,
+            )
+        else:
+            resolved_prompt = inline_prompt
+        has_prompt = bool(resolved_prompt.strip())
+        mode_val, use_wt, wt_dir, opt_err = _validate_adopt_options(
+            name=name,
+            mode=job.get("mode"),
+            worktree=job.get("worktree"),
+            worktree_dir=job.get("worktree_dir"),
+            oneshot=job.get("oneshot"),
+            has_prompt=has_prompt,
+            thread_ref=thread_ref,
+            diff_max_chars=job.get("diff_max_chars"),
+        )
+        if opt_err is not None:
+            err_code = opt_err.get("error") or "invalid_adopt_options"
+            detail = opt_err.get("detail")
+            msg = f"{err_code}: {detail}" if detail else str(err_code)
+            raise ValueError(f"batch adopt job {name!r}: {msg}")
+        label = name
+        cmd.extend(["--thread", thread_ref, "--name", name])
+        cmd.extend(["--mode", mode_val])
+        if job.get("role"):
+            cmd.extend(["--role", str(job["role"])])
+        if job.get("cwd"):
+            cmd.extend(["--cwd", str(job["cwd"])])
+        if use_wt:
+            cmd.append("--worktree")
+        if wt_dir:
+            cmd.extend(["--worktree-dir", wt_dir])
+        if job.get("model"):
+            cmd.extend(["--model", str(job["model"])])
+        if job.get("effort"):
+            cmd.extend(["--effort", str(job["effort"])])
+        if job.get("sandbox"):
+            cmd.extend(["--sandbox", str(job["sandbox"])])
+        if job.get("windows_sandbox"):
+            cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
+        for ad in job.get("add_dirs") or []:
+            cmd.extend(["--add-dir", str(ad)])
+        if job.get("skip_git_check"):
+            cmd.append("--skip-git-check")
+        if job.get("skip_rollout_check"):
+            cmd.append("--skip-rollout-check")
+        for img in job.get("images") or []:
+            cmd.extend(["--image", str(img)])
+        for cfg in job.get("extra_config") or []:
+            cmd.extend(["--extra-config", str(cfg)])
+        if job.get("use_user_config"):
+            cmd.append("--use-user-config")
+        if job.get("timeout") is not None:
+            timeout_val = _parse_batch_non_negative_int(
+                job["timeout"], field_name="timeout", job_desc=f"batch adopt job {name!r}"
+            )
+            cmd.extend(["--timeout", str(timeout_val)])
+        if job.get("with_diff"):
+            cmd.append("--with-diff")
+        if job.get("diff_max_chars") is not None:
+            dmc_val = _parse_batch_non_negative_int(
+                job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch adopt job {name!r}"
+            )
+            cmd.extend(["--diff-max-chars", str(dmc_val)])
+        if job.get("oneshot"):
+            cmd.append("--oneshot")
+        if has_prompt:
+            prompt_text = resolved_prompt
             cmd.extend(["--prompt", "-"])
 
     elif action == "review":
@@ -6812,7 +7761,10 @@ def _build_batch_child_cmd(
         if job.get("windows_sandbox"):
             cmd.extend(["--windows-sandbox", str(job["windows_sandbox"])])
         if job.get("timeout") is not None:
-            cmd.extend(["--timeout", str(int(job["timeout"]))])
+            timeout_val = _parse_batch_non_negative_int(
+                job["timeout"], field_name="timeout", job_desc=f"batch review job {label!r}"
+            )
+            cmd.extend(["--timeout", str(timeout_val)])
 
     return cmd, prompt_text, label
 
@@ -6842,10 +7794,14 @@ def _run_batch_job(
     job: dict[str, Any],
     *,
     state_dir_override: str | None,
+    prepared: tuple[list[str], str | None, str] | None = None,
 ) -> dict[str, Any]:
     action = str(job.get("action") or "spawn").strip().lower()
     t0 = time.monotonic()
-    cmd, prompt_text, label = _build_batch_child_cmd(job, state_dir_override=state_dir_override)
+    if prepared is not None:
+        cmd, prompt_text, label = prepared
+    else:
+        cmd, prompt_text, label = _build_batch_child_cmd(job, state_dir_override=state_dir_override)
     env = dict(os.environ)
     env["CODEX_SUBAGENT_IN_BATCH"] = "1"
     env.setdefault("PYTHONUTF8", "1")
@@ -6913,11 +7869,15 @@ def cmd_batch(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "invalid_max_parallel", "detail": "--max-parallel must be >= 1"}, ensure_ascii=False))
         return 2
 
-    # Validate every job upfront before launching any Codex subprocess.
+    # Validate every job upfront and capture immutable command/prompt snapshots before launching any subprocess.
     seen_targets: set[str] = set()
+    child_parser = build_parser(_BatchPreflightParser)
+    prepared_jobs: list[tuple[list[str], str | None, str]] = []
     for idx, job in enumerate(jobs):
         try:
-            _, _, label = _build_batch_child_cmd(job, state_dir_override=args.state_dir)
+            prepared_entry = _build_batch_child_cmd(job, state_dir_override=args.state_dir)
+            child_cmd, _, label = prepared_entry
+            child_parser.parse_args(child_cmd[2:])  # Skip Python executable and script path.
         except ValueError as exc:
             print(
                 json.dumps(
@@ -6926,8 +7886,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 )
             )
             return 2
+        prepared_jobs.append(prepared_entry)
         action = str(job.get("action") or "spawn").strip().lower()
-        if action in ("spawn", "send", "fork"):
+        if action in ("spawn", "send", "fork", "adopt"):
             key = canonical_agent_key(label)
             if key in seen_targets:
                 print(
@@ -6964,7 +7925,13 @@ def cmd_batch(args: argparse.Namespace) -> int:
     workers = min(max_parallel, len(jobs))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {
-            pool.submit(_run_batch_job, idx, job, state_dir_override=args.state_dir): idx
+            pool.submit(
+                _run_batch_job,
+                idx,
+                job,
+                state_dir_override=args.state_dir,
+                prepared=prepared_jobs[idx],
+            ): idx
             for idx, job in enumerate(jobs)
         }
         for fut in as_completed(futs):
@@ -7055,11 +8022,16 @@ def _compact_gate_marker_path(state_dir: Path, conv_id: str) -> Path:
     return hook_dir / f"compact_gate_{_safe_conv_key(conv_id)}.json"
 
 
+class _HookStateLockBusy(TimeoutError):
+    pass
+
+
 @contextlib.contextmanager
-def _hook_state_lock(state_dir: Path, timeout_s: float = 2.0):
+def _hook_state_lock(state_dir: Path, conv_id: str | None = None, timeout_s: float = 2.0):
     hook_dir = state_dir / "hook_state"
     hook_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = hook_dir / "hook_state.lock"
+    lock_name = "hook_state.lock" if conv_id is None else f"compact_gate_{_safe_conv_key(conv_id)}.lock"
+    lock_path = hook_dir / lock_name
     f = open(lock_path, "a+b")
     acquired = False
     deadline = time.monotonic() + timeout_s
@@ -7076,7 +8048,7 @@ def _hook_state_lock(state_dir: Path, timeout_s: float = 2.0):
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("hook_state_lock_busy")
+                    raise _HookStateLockBusy("hook_state_lock_busy")
                 time.sleep(0.02)
         yield
     finally:
@@ -7118,7 +8090,7 @@ def _record_compact_gate_inflight(
         return False
     ts = float(now_epoch if now_epoch is not None else time.time())
     marker_path = _compact_gate_marker_path(state_dir, conv_id)
-    with _hook_state_lock(state_dir):
+    with _hook_state_lock(state_dir, conv_id):
         existing: dict[str, Any] = {}
         if marker_path.is_file():
             with contextlib.suppress(Exception):
@@ -7164,7 +8136,7 @@ def _record_compact_gate_completion(
         return False
     ts = float(now_epoch if now_epoch is not None else time.time())
     marker_path = _compact_gate_marker_path(state_dir, conv_id)
-    with _hook_state_lock(state_dir):
+    with _hook_state_lock(state_dir, conv_id):
         existing: dict[str, Any] = {}
         if marker_path.is_file():
             with contextlib.suppress(Exception):
@@ -7244,15 +8216,9 @@ def _build_still_paused_response(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any]:
-    """Scan transcript.jsonl backwards in chunks to classify state since last PLANNER_RESPONSE.
-
-    Classifies outcome into three explicit statuses:
-      - ``observed_user_action``: saw CHECKPOINT or USER_INPUT/USER_EXPLICIT after last planner step
-      - ``planner_found``: located the latest PLANNER_RESPONSE with timestamp and token usage
-      - ``insufficient_evidence``: missing/unreadable transcript or no anchor within scan budget
-    """
-    info: dict[str, Any] = {
+def _empty_compact_gate_transcript() -> dict[str, Any]:
+    return {
+        "scanned_bytes": 0,
         "status": "insufficient_evidence",
         "found": False,
         "compacted_since_planner": False,
@@ -7261,6 +8227,17 @@ def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any
         "planner_epoch": None,
         "context_tokens": 0,
     }
+
+
+def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any]:
+    """Scan transcript.jsonl backwards in chunks to classify state since last PLANNER_RESPONSE.
+
+    Classifies outcome into three explicit statuses:
+      - ``observed_user_action``: saw CHECKPOINT or USER_INPUT/USER_EXPLICIT after last planner step
+      - ``planner_found``: located the latest PLANNER_RESPONSE with timestamp and token usage
+      - ``insufficient_evidence``: missing/unreadable transcript or no anchor within scan budget
+    """
+    info = _empty_compact_gate_transcript()
     try:
         if not transcript_path.is_file():
             return info
@@ -7284,7 +8261,9 @@ def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any
                 read_len = min(chunk_size, end_pos, max_scan_bytes - scanned)
                 start_pos = end_pos - read_len
                 f.seek(start_pos)
-                buf = f.read(read_len) + trailing_partial
+                chunk = f.read(read_len)
+                info["scanned_bytes"] += len(chunk)
+                buf = chunk + trailing_partial
                 scanned += read_len
                 end_pos = start_pos
 
@@ -7337,223 +8316,300 @@ def _inspect_transcript_for_compact_gate(transcript_path: Path) -> dict[str, Any
     return info
 
 
+def _decide_compact_gate_transition(
+    marker: dict[str, Any],
+    payload: dict[str, Any],
+    tr_info: dict[str, Any],
+    ts_now: float,
+    threshold_seconds: float,
+    threshold_tokens: int,
+) -> tuple[dict[str, Any], dict[str, Any], bool, str]:
+    original = marker
+    marker = dict(original)
+
+    def finish(response: dict[str, Any], reason: str):
+        return marker, response, marker != original, reason
+
+    inflight = _prune_inflight(marker.get("inflight"), ts_now)
+    has_pending = bool(marker.get("pending"))
+    has_inflight = bool(inflight)
+    paused_step = marker.get("paused_planner_step")
+    paused_last_input = marker.get("paused_last_user_input")
+    paused_last_input_id = marker.get("paused_last_user_input_id")
+    has_cur_last_input, cur_last_input = _extract_payload_last_user_input(payload)
+    cur_last_input_id = _extract_payload_user_input_id(payload)
+    has_paused_latch = paused_step is not None
+
+    if not has_pending and not has_inflight and not has_paused_latch:
+        return finish({}, "no_active_state")
+
+    completed_epoch = float(marker.get("completed_epoch") or 0.0)
+    pending_fresh = has_pending and (ts_now - completed_epoch) <= DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS
+    runs = list(marker.get("runs") or [])
+    last_gated_step = marker.get("last_gated_planner_step")
+    released_step = marker.get("user_released_planner_step")
+
+    marker["inflight"] = inflight
+
+    # Gather active run references from completed, paused, or still-inflight runs.
+    if not runs and marker.get("paused_runs"):
+        runs = list(marker.get("paused_runs") or [])
+    if not runs and has_inflight:
+        for item in inflight.values():
+            runs.extend(list(item.get("runs") or []))
+
+    tr_status = tr_info["status"]
+
+    # Compare user input signals ONLY when both calls actually provided the signal.
+    # Prefer explicit host user message ID/seq when present on both calls (handles repeated
+    # identical replies like "继续" -> "继续" even if transcript flush lags).
+    if paused_last_input_id is not None and cur_last_input_id is not None:
+        user_changed_prompt = cur_last_input_id != str(paused_last_input_id)
+    else:
+        user_changed_prompt = (
+            paused_last_input is not None
+            and has_cur_last_input
+            and cur_last_input is not None
+            and cur_last_input != str(paused_last_input)
+            and not (str(paused_last_input) != "" and cur_last_input == "")
+        )
+
+    # Evaluate active pause latch using explicit 3-way evidence classification:
+    #   1) observed_user_action -> release latch and allow immediately
+    #   2) confirmed planner_step advanced -> release old latch and evaluate new step normally
+    #   3) still on paused_step OR insufficient_evidence -> keep pause active and block wakeup
+    if has_paused_latch:
+        observed_user_action = (
+            tr_status == "observed_user_action"
+            or tr_info["compacted_since_planner"]
+            or tr_info["user_input_after_planner"]
+            or user_changed_prompt
+        )
+        confirmed_planner_advanced = (
+            tr_status == "planner_found"
+            and tr_info["found"]
+            and tr_info["planner_step"] is not None
+            and tr_info["planner_step"] != paused_step
+        )
+        if observed_user_action or confirmed_planner_advanced:
+            marker["paused_planner_step"] = None
+            marker["paused_last_user_input"] = None
+            marker["paused_last_user_input_id"] = None
+            marker["paused_runs"] = []
+            if observed_user_action:
+                marker["pending"] = False
+                marker["last_gated_planner_step"] = None
+                marker["user_released_planner_step"] = paused_step
+                return finish({}, "observed_user_action")
+            marker["user_released_planner_step"] = None
+        else:
+            # Only consume `pending` when we positively confirmed we are still on paused_step;
+            # on insufficient_evidence, keep `pending` intact as well as the pause latch.
+            if tr_status == "planner_found" and has_pending:
+                marker["pending"] = False
+            return finish(_build_still_paused_response(runs), "paused_latch")
+
+    if not pending_fresh and not has_inflight:
+        if has_pending and not pending_fresh:
+            marker["pending"] = False
+        return finish({}, "pending_expired")
+
+    # Do NOT consume `pending` when transcript context is missing/unreadable; preserve it
+    # (bounded by TTL) so a subsequent PreInvocation with valid transcript still evaluates it.
+    if tr_status == "insufficient_evidence":
+        return finish({}, "insufficient_evidence")
+
+    # Sufficient transcript context is now available: consume one-shot completion notification.
+    if has_pending:
+        marker["pending"] = False
+
+    if (
+        tr_status == "observed_user_action"
+        or tr_info["compacted_since_planner"]
+        or tr_info["user_input_after_planner"]
+        or not tr_info["found"]
+    ):
+        return finish({}, "observed_user_action")
+
+    planner_step = tr_info["planner_step"]
+    planner_epoch = float(tr_info["planner_epoch"])
+    context_tokens = int(tr_info["context_tokens"])
+    elapsed_s = ts_now - planner_epoch
+    if elapsed_s < 0:
+        return finish({}, "future_planner_timestamp")
+
+    if planner_step is not None and released_step is not None and planner_step == released_step:
+        return finish({}, "already_released")
+
+    # Deduplicate across multiple parallel subagents (or legacy state without paused_planner_step)
+    # before user responds: pause subsequent wakeups for the exact same planner step.
+    # NOTE: Antigravity requires `terminationBehavior: "terminate"` to be paired with an
+    # `errorMessage` step in `injectSteps` to actually halt the invocation.
+    if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
+        marker["paused_planner_step"] = planner_step
+        marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
+        marker["paused_last_user_input_id"] = cur_last_input_id
+        marker["paused_runs"] = runs[-8:]
+        return finish(_build_still_paused_response(runs), "paused_latch")
+
+    if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
+        marker["last_gated_planner_step"] = planner_step
+        marker["last_gated_epoch"] = ts_now
+        marker["user_released_planner_step"] = None
+        marker["paused_planner_step"] = planner_step
+        marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
+        marker["paused_last_user_input_id"] = cur_last_input_id
+        marker["paused_runs"] = runs[-8:]
+
+        mins = elapsed_s / 60.0
+        ctx_k = context_tokens / 1000.0
+        run_refs = [
+            f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
+            for r in runs[-4:]
+            if isinstance(r, dict) and r.get("run_id")
+        ]
+        ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+        trigger_label = "returned" if pending_fresh else "still running (timeout wakeup)"
+        msg = (
+            f"[codex-subagent] Codex subagent {trigger_label} after {mins:.1f} min while context is "
+            f"~{ctx_k:.0f}k tokens (gate: >{int(threshold_seconds)}s & >={threshold_tokens // 1000}k). "
+            "Paused before main-model cold read. Recommended: switch to Flash -> run /compact -> "
+            "switch back -> reply '继续'. Or reply '继续' directly to proceed without compacting."
+            f"{ref_suffix}"
+        )
+        response = {
+            "injectSteps": [{"errorMessage": {"userMessage": msg}}],
+            "terminationBehavior": "terminate",
+        }
+
+        return finish(response, "threshold_exceeded")
+
+    return finish({}, "below_threshold")
+
+
+_COMPACT_GATE_DIAG_MAX_BYTES = 256 * 1024
+
+
+def _record_compact_gate_diagnostic(
+    state_dir: Path,
+    conv_id: str,
+    outcome: str,
+    reason: str,
+    started: float,
+    tr_info: dict[str, Any],
+    error_type: str | None = None,
+) -> None:
+    with contextlib.suppress(Exception):
+        debug = os.environ.get("CODEX_SUBAGENT_COMPACT_GATE_DEBUG", "").strip().lower()
+        if outcome == "allow" and debug not in {"1", "true", "on"}:
+            return
+        entry = {
+            "ts": now_iso(),
+            "conv_key": _safe_conv_key(conv_id),
+            "outcome": outcome,
+            "reason": reason,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+            "scanned_bytes": tr_info["scanned_bytes"],
+            "tr_status": tr_info["status"],
+        }
+        if error_type is not None:
+            entry["error_type"] = error_type
+        line = (json.dumps(entry) + "\n").encode("ascii")
+        limit = _COMPACT_GATE_DIAG_MAX_BYTES
+        if len(line) > limit:
+            return
+        path = state_dir / "hook_state" / "compact_gate_diag.jsonl"
+
+        # The shared log has its own lock and skips writes on contention.
+        with _hook_state_lock(state_dir, timeout_s=0):
+            size = path.stat().st_size if path.exists() else 0
+            if size + len(line) <= limit:
+                with path.open("ab") as log:
+                    log.write(line)
+                return
+            with path.open("rb") as log:
+                log.seek(max(0, size - (limit - len(line)) - 1))
+                tail = log.read(limit).partition(b"\n")[2]
+            atomic_write_text(path, (tail + line).decode("ascii"))
+
+
 def evaluate_compact_gate(
     payload: dict[str, Any],
     *,
     state_dir: Path,
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
-    enabled, threshold_seconds, threshold_tokens = _parse_compact_gate_config()
-    if not enabled:
+    started = time.monotonic()
+    conv_id = ""
+    tr_info = _empty_compact_gate_transcript()
+    outcome, reason, error_type = "allow", "disabled", None
+    try:
+        enabled, threshold_seconds, threshold_tokens = _parse_compact_gate_config()
+        conv_id = str(payload.get("conversationId") or "").strip()
+        if not enabled:
+            return {}
+        if not conv_id:
+            reason = "missing_conversation"
+            return {}
+
+        ts_now = float(now_epoch if now_epoch is not None else time.time())
+        marker_path = _compact_gate_marker_path(state_dir, conv_id)
+        if not marker_path.is_file():
+            reason = "missing_marker"
+            return {}
+
+        with _hook_state_lock(state_dir, conv_id):
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                if not isinstance(marker, dict):
+                    raise ValueError("Expected a marker object")
+            except (ValueError, RecursionError) as exc:
+                outcome, reason, error_type = "fail_open_error", "corrupt_marker", type(exc).__name__
+                return {}
+
+            tr_raw = payload.get("transcriptPath")
+            if tr_raw and (
+                marker.get("pending")
+                or marker.get("inflight")
+                or marker.get("paused_planner_step") is not None
+            ):
+                tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
+            next_marker, response, mutated, reason = _decide_compact_gate_transition(
+                marker, payload, tr_info, ts_now, threshold_seconds, threshold_tokens
+            )
+            if mutated:
+                atomic_write_json(marker_path, next_marker)
+            if response:
+                outcome = "gate_pause" if reason == "threshold_exceeded" else "still_paused"
+            return response
+    except _HookStateLockBusy as exc:
+        outcome, reason, error_type = "fail_open_error", "lock_busy", type(exc).__name__
         return {}
-
-    conv_id = str(payload.get("conversationId") or "").strip()
-    if not conv_id:
+    except Exception as exc:
+        outcome, reason, error_type = "fail_open_error", "unhandled_error", type(exc).__name__
         return {}
-
-    ts_now = float(now_epoch if now_epoch is not None else time.time())
-    marker_path = _compact_gate_marker_path(state_dir, conv_id)
-    if not marker_path.is_file():
-        return {}
-
-    with _hook_state_lock(state_dir):
-        try:
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-        if not isinstance(marker, dict):
-            return {}
-
-        inflight = _prune_inflight(marker.get("inflight"), ts_now)
-        has_pending = bool(marker.get("pending"))
-        has_inflight = bool(inflight)
-        paused_step = marker.get("paused_planner_step")
-        paused_last_input = marker.get("paused_last_user_input")
-        paused_last_input_id = marker.get("paused_last_user_input_id")
-        has_cur_last_input, cur_last_input = _extract_payload_last_user_input(payload)
-        cur_last_input_id = _extract_payload_user_input_id(payload)
-        has_paused_latch = paused_step is not None
-
-        if not has_pending and not has_inflight and not has_paused_latch:
-            return {}
-
-        completed_epoch = float(marker.get("completed_epoch") or 0.0)
-        pending_fresh = has_pending and (ts_now - completed_epoch) <= DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS
-        runs = list(marker.get("runs") or [])
-        last_gated_step = marker.get("last_gated_planner_step")
-        released_step = marker.get("user_released_planner_step")
-
-        marker["inflight"] = inflight
-
-        # Gather active run references from completed, paused, or still-inflight runs.
-        if not runs and marker.get("paused_runs"):
-            runs = list(marker.get("paused_runs") or [])
-        if not runs and has_inflight:
-            for item in inflight.values():
-                runs.extend(list(item.get("runs") or []))
-
-        tr_raw = payload.get("transcriptPath")
-        if tr_raw:
-            tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
-        else:
-            tr_info = {
-                "status": "insufficient_evidence",
-                "found": False,
-                "compacted_since_planner": False,
-                "user_input_after_planner": False,
-                "planner_step": None,
-                "planner_epoch": None,
-                "context_tokens": 0,
-            }
-        tr_status = tr_info["status"]
-
-        # Compare user input signals ONLY when both calls actually provided the signal.
-        # Prefer explicit host user message ID/seq when present on both calls (handles repeated
-        # identical replies like "继续" -> "继续" even if transcript flush lags).
-        if paused_last_input_id is not None and cur_last_input_id is not None:
-            user_changed_prompt = cur_last_input_id != str(paused_last_input_id)
-        else:
-            user_changed_prompt = (
-                paused_last_input is not None
-                and has_cur_last_input
-                and cur_last_input is not None
-                and cur_last_input != str(paused_last_input)
-                and not (str(paused_last_input) != "" and cur_last_input == "")
-            )
-
-        # Evaluate active pause latch using explicit 3-way evidence classification:
-        #   1) observed_user_action -> release latch and allow immediately
-        #   2) confirmed planner_step advanced -> release old latch and evaluate new step normally
-        #   3) still on paused_step OR insufficient_evidence -> keep pause active and block wakeup
-        if has_paused_latch:
-            observed_user_action = (
-                tr_status == "observed_user_action"
-                or tr_info["compacted_since_planner"]
-                or tr_info["user_input_after_planner"]
-                or user_changed_prompt
-            )
-            confirmed_planner_advanced = (
-                tr_status == "planner_found"
-                and tr_info["found"]
-                and tr_info["planner_step"] is not None
-                and tr_info["planner_step"] != paused_step
-            )
-            if observed_user_action or confirmed_planner_advanced:
-                marker["paused_planner_step"] = None
-                marker["paused_last_user_input"] = None
-                marker["paused_last_user_input_id"] = None
-                marker["paused_runs"] = []
-                if observed_user_action:
-                    marker["pending"] = False
-                    marker["last_gated_planner_step"] = None
-                    marker["user_released_planner_step"] = paused_step
-                    atomic_write_json(marker_path, marker)
-                    return {}
-                marker["user_released_planner_step"] = None
-            else:
-                # Only consume `pending` when we positively confirmed we are still on paused_step;
-                # on insufficient_evidence, keep `pending` intact as well as the pause latch.
-                if tr_status == "planner_found" and has_pending:
-                    marker["pending"] = False
-                atomic_write_json(marker_path, marker)
-                return _build_still_paused_response(runs)
-
-        if not pending_fresh and not has_inflight:
-            if has_pending and not pending_fresh:
-                marker["pending"] = False
-            atomic_write_json(marker_path, marker)
-            return {}
-
-        # Do NOT consume `pending` when transcript context is missing/unreadable; preserve it
-        # (bounded by TTL) so a subsequent PreInvocation with valid transcript still evaluates it.
-        if tr_status == "insufficient_evidence":
-            atomic_write_json(marker_path, marker)
-            return {}
-
-        # Sufficient transcript context is now available: consume one-shot completion notification.
-        if has_pending:
-            marker["pending"] = False
-
-        if (
-            tr_status == "observed_user_action"
-            or tr_info["compacted_since_planner"]
-            or tr_info["user_input_after_planner"]
-            or not tr_info["found"]
-        ):
-            atomic_write_json(marker_path, marker)
-            return {}
-
-        planner_step = tr_info["planner_step"]
-        planner_epoch = float(tr_info["planner_epoch"])
-        context_tokens = int(tr_info["context_tokens"])
-        elapsed_s = ts_now - planner_epoch
-        if elapsed_s < 0:
-            atomic_write_json(marker_path, marker)
-            return {}
-
-        if planner_step is not None and released_step is not None and planner_step == released_step:
-            atomic_write_json(marker_path, marker)
-            return {}
-
-        # Deduplicate across multiple parallel subagents (or legacy state without paused_planner_step)
-        # before user responds: pause subsequent wakeups for the exact same planner step.
-        # NOTE: Antigravity requires `terminationBehavior: "terminate"` to be paired with an
-        # `errorMessage` step in `injectSteps` to actually halt the invocation.
-        if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
-            marker["paused_planner_step"] = planner_step
-            marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
-            marker["paused_last_user_input_id"] = cur_last_input_id
-            marker["paused_runs"] = runs[-8:]
-            atomic_write_json(marker_path, marker)
-            return _build_still_paused_response(runs)
-
-        if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
-            marker["last_gated_planner_step"] = planner_step
-            marker["last_gated_epoch"] = ts_now
-            marker["user_released_planner_step"] = None
-            marker["paused_planner_step"] = planner_step
-            marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
-            marker["paused_last_user_input_id"] = cur_last_input_id
-            marker["paused_runs"] = runs[-8:]
-            atomic_write_json(marker_path, marker)
-
-            mins = elapsed_s / 60.0
-            ctx_k = context_tokens / 1000.0
-            run_refs = [
-                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
-                for r in runs[-4:]
-                if isinstance(r, dict) and r.get("run_id")
-            ]
-            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
-            trigger_label = "returned" if pending_fresh else "still running (timeout wakeup)"
-            msg = (
-                f"[codex-subagent] Codex subagent {trigger_label} after {mins:.1f} min while context is "
-                f"~{ctx_k:.0f}k tokens (gate: >{int(threshold_seconds)}s & >={threshold_tokens // 1000}k). "
-                "Paused before main-model cold read. Recommended: switch to Flash -> run /compact -> "
-                "switch back -> reply '继续'. Or reply '继续' directly to proceed without compacting."
-                f"{ref_suffix}"
-            )
-            return {
-                "injectSteps": [{"errorMessage": {"userMessage": msg}}],
-                "terminationBehavior": "terminate",
-            }
-
-        atomic_write_json(marker_path, marker)
-
-    return {}
+    finally:
+        _record_compact_gate_diagnostic(state_dir, conv_id, outcome, reason, started, tr_info, error_type)
 
 
 def cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
     # Strictly fail-open exit 0 so a hook error can never break Antigravity turns.
+    started = time.monotonic()
+    state_dir = None
     try:
+        state_dir = get_state_dir(args.state_dir)
         raw = sys.stdin.read() if not sys.stdin.isatty() else ""
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
-        state_dir = get_state_dir(args.state_dir)
         out = evaluate_compact_gate(payload, state_dir=state_dir)
         print(json.dumps(out, ensure_ascii=False))
-    except BaseException:
+    except BaseException as exc:
+        if state_dir is not None:
+            _record_compact_gate_diagnostic(
+                state_dir, "", "fail_open_error", "unhandled_error",
+                started, _empty_compact_gate_transcript(), type(exc).__name__,
+            )
         print("{}")
     return 0
 
@@ -7562,8 +8618,17 @@ def cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+class _BatchPreflightParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        # Batch job data cannot request interactive CLI help.
+        super().__init__(*args, **{**kwargs, "add_help": False})
+
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def build_parser(parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p = parser_class(
         prog="codex_agent.py",
         description="Antigravity control plane for OpenAI Codex subagents (ExecBackend).",
     )
@@ -7597,7 +8662,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--image", action="append", default=[])
     p_spawn.add_argument("--extra-config", action="append", default=[], help="Extra -c key=value")
     p_spawn.add_argument("--use-user-config", action="store_true", help="Load ~/.codex/config.toml (default ignores desktop MCPs for speed/stability)")
-    p_spawn.add_argument("--timeout", type=int, default=300, help="Hard timeout in seconds (0=unlimited)")
+    default_timeout = _default_turn_timeout_seconds()
+    p_spawn.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=default_timeout,
+        help=f"Hard timeout in seconds (default: {default_timeout}, 0=unlimited; env CODEX_SUBAGENT_DEFAULT_TIMEOUT)",
+    )
     p_spawn.add_argument(
         "--with-diff",
         action="store_true",
@@ -7636,7 +8707,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Windows sandbox mode override (default: inherit from session or elevated)",
     )
-    p_send.add_argument("--timeout", type=int, default=300, help="Hard timeout in seconds (0=unlimited)")
+    p_send.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=default_timeout,
+        help=f"Hard timeout in seconds (default: {default_timeout}, 0=unlimited; env CODEX_SUBAGENT_DEFAULT_TIMEOUT)",
+    )
     p_send.add_argument(
         "--with-diff",
         action="store_true",
@@ -7658,8 +8734,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.set_defaults(func=cmd_send)
 
     # fork
-    p_fork = sub.add_parser("fork", help="Fork an idle session into a new named subagent")
-    p_fork.add_argument("source_name", help="Source agent alias")
+    p_fork = sub.add_parser("fork", help="Fork an idle session or external Codex thread into a new named subagent")
+    p_fork.add_argument("source_name", nargs="?", default=None, help="Source managed agent alias (omit when using --from-thread)")
+    p_fork.add_argument(
+        "--from-thread",
+        default=None,
+        help="External Codex thread UUID or 'codex://threads/<uuid>' to fork directly",
+    )
     p_fork.add_argument("--new-name", required=True, help="New unique agent alias for the fork")
     p_fork.add_argument("--role", default=None, help="Optional role override")
     p_fork.add_argument("--cwd", default=None, help="Optional explicit target working directory")
@@ -7675,10 +8756,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Windows sandbox mode override (default: inherit from source or elevated)",
     )
     p_fork.add_argument("--skip-git-check", action="store_true")
+    p_fork.add_argument(
+        "--skip-rollout-check",
+        action="store_true",
+        help="Skip verifying that --from-thread exists under CODEX_HOME/sessions",
+    )
     p_fork.add_argument("--image", action="append", default=[])
     p_fork.add_argument("--extra-config", action="append", default=[])
     p_fork.add_argument("--use-user-config", action="store_true")
-    p_fork.add_argument("--timeout", type=int, default=300)
+    p_fork.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=default_timeout,
+        help=f"Hard timeout in seconds (default: {default_timeout}, 0=unlimited; env CODEX_SUBAGENT_DEFAULT_TIMEOUT)",
+    )
     p_fork.add_argument(
         "--with-diff",
         action="store_true",
@@ -7693,6 +8784,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_fork.add_argument("--prompt", default=None, help="Prompt string or '-' for stdin")
     p_fork.add_argument("--prompt-file", default=None, help="Read prompt from UTF-8 file")
     p_fork.set_defaults(func=cmd_fork)
+
+    # adopt (attach or fork an existing external Codex thread as a managed subagent)
+    p_adopt = sub.add_parser(
+        "adopt",
+        help="Attach or fork an existing local Codex thread (UUID or codex://threads/<uuid>) as a managed subagent",
+    )
+    p_adopt.add_argument(
+        "--thread",
+        required=True,
+        help="Existing Codex thread UUID or 'codex://threads/<uuid>' URI",
+    )
+    p_adopt.add_argument("--name", required=True, help="Unique managed agent alias")
+    p_adopt.add_argument(
+        "--mode",
+        choices=VALID_ADOPT_MODES,
+        default="fork",
+        help="fork (default, safe: branches without mutating original thread) or resume (attach in place)",
+    )
+    p_adopt.add_argument("--role", default="worker", help="Role label")
+    p_adopt.add_argument(
+        "--cwd",
+        default=None,
+        help="Target working directory (defaults to the thread's recorded rollout cwd if available)",
+    )
+    p_adopt.add_argument("--worktree", action="store_true", help="Create a locked git worktree (--mode fork only)")
+    p_adopt.add_argument("--worktree-dir", default=None, help="Optional explicit directory for --worktree")
+    p_adopt.add_argument("--model", default=None, help=f"Model slug (default: {DEFAULT_MODEL})")
+    p_adopt.add_argument("--effort", choices=VALID_EFFORTS, default=None, help=f"Reasoning effort (default: {DEFAULT_EFFORT})")
+    p_adopt.add_argument("--sandbox", choices=VALID_SANDBOXES, default="workspace-write")
+    p_adopt.add_argument(
+        "--windows-sandbox",
+        choices=VALID_WINDOWS_SANDBOXES,
+        default=None,
+        help=f"Windows sandbox mode when ignoring user config (default: {DEFAULT_WINDOWS_SANDBOX})",
+    )
+    p_adopt.add_argument("--add-dir", action="append", default=[])
+    p_adopt.add_argument("--skip-git-check", action="store_true")
+    p_adopt.add_argument(
+        "--skip-rollout-check",
+        action="store_true",
+        help="Skip verifying that --thread exists under CODEX_HOME/sessions",
+    )
+    p_adopt.add_argument("--image", action="append", default=[])
+    p_adopt.add_argument("--extra-config", action="append", default=[], help="Extra -c key=value")
+    p_adopt.add_argument("--use-user-config", action="store_true", help="Load ~/.codex/config.toml")
+    p_adopt.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=default_timeout,
+        help=f"Hard timeout in seconds (default: {default_timeout}, 0=unlimited; env CODEX_SUBAGENT_DEFAULT_TIMEOUT)",
+    )
+    p_adopt.add_argument(
+        "--with-diff",
+        action="store_true",
+        help="Attach bounded baseline diff_summary inline in adopt JSON output",
+    )
+    p_adopt.add_argument(
+        "--diff-max-chars",
+        type=_non_negative_int,
+        default=DEFAULT_INLINE_DIFF_MAX_CHARS,
+        help=f"Max chars per patch section when --with-diff is set (default: {DEFAULT_INLINE_DIFF_MAX_CHARS})",
+    )
+    p_adopt.add_argument(
+        "--oneshot",
+        action="store_true",
+        help="Auto-archive managed session when status=='done' and report is valid (protects original thread in --mode resume)",
+    )
+    p_adopt.add_argument("--prompt", default=None, help="Prompt string or '-' for stdin (optional in --mode resume)")
+    p_adopt.add_argument("--prompt-file", default=None, help="Read prompt from UTF-8 file")
+    p_adopt.set_defaults(func=cmd_adopt)
 
     # review
     p_rev = sub.add_parser("review", help="Run read-only standard or adversarial code review")
@@ -7713,7 +8874,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Windows sandbox mode override (default: {DEFAULT_WINDOWS_SANDBOX})",
     )
-    p_rev.add_argument("--timeout", type=int, default=300)
+    p_rev.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=default_timeout,
+        help=f"Hard timeout in seconds (default: {default_timeout}, 0=unlimited; env CODEX_SUBAGENT_DEFAULT_TIMEOUT)",
+    )
     p_rev.set_defaults(func=cmd_review)
 
     # list
@@ -7746,7 +8912,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument(
         "--archive-codex",
         action="store_true",
-        help="Also archive the underlying Codex CLI session via `codex archive`",
+        help="Also archive the underlying Codex CLI session via `codex archive` (skips external --mode resume threads unless --force-archive-external)",
+    )
+    p_close.add_argument(
+        "--force-archive-external",
+        action="store_true",
+        help="Allow --archive-codex to archive an external Codex thread adopted in --mode resume",
     )
     p_close.add_argument(
         "--remove-worktree",

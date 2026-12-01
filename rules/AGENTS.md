@@ -24,7 +24,7 @@ Run `python $py models` to verify the models available on the user's local Codex
 - Controller path:
   - Windows PowerShell: `$py = Join-Path $env:USERPROFILE ".gemini\config\plugins\codex-subagent\skills\codex-subagent\scripts\codex_agent.py"`
   - macOS / Linux: `py="$HOME/.gemini/config/plugins/codex-subagent/skills/codex-subagent/scripts/codex_agent.py"`
-- On Windows PowerShell, set UTF-8 (`[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8`), pipe prompts/specs via `--prompt -` / `--spec -`, and run with `WaitMsBeforeAsync: 500` (when overlapping independent work) or `5000` (otherwise), `NotificationTimeoutSeconds: 300` (no polling).
+- On Windows PowerShell, set UTF-8 (`[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8`), pipe prompts/specs via `--prompt -` / `--spec -`, and run with `WaitMsBeforeAsync: 500` (when overlapping independent work) or `5000` (otherwise), `NotificationTimeoutSeconds: 1800` (no polling; default Codex turn timeout is also `1800`s / 30 min, configurable via `--timeout` or `CODEX_SUBAGENT_DEFAULT_TIMEOUT`, `0` = unlimited).
 - **One-shot exploration / server / audit** (auto-archives on `status=="done"`, saves `close` turn; disallowed with `--worktree`):
   `$prompt | python $py spawn --name <alias> --role <role> --cwd "<dir>" --model gpt-6-luna --effort low --sandbox read-only --oneshot --prompt -`
 - **Isolated worktree coding** (returns inline `diff_summary`, saves separate `diff` turn):
@@ -33,6 +33,9 @@ Run `python $py models` to verify the models available on the user's local Codex
   `$specJson | python $py batch --spec - [--max-parallel 4]`
 - **Image generation / editing** (uses Codex's native `image_gen` — pass `--image <ref_path>` for reference/edit; save final PNG into the user's configured output directory; **inline display rule**: after generation, ALWAYS also copy the final PNG into the current conversation's `<Artifact Directory Path>/<filename>.png` and embed it directly in the chat reply as `![caption](file:///<Artifact Directory Path>/<filename>.png)` so the image renders inline in chat just like native image generation, alongside a clickable link to the saved file):
   `$prompt | python $py spawn --name <alias> --role "Image Generator" --cwd "<out_dir>" --skip-git-check --model gpt-6.2-sol --effort low --sandbox workspace-write --windows-sandbox unelevated --extra-config features.image_generation=true --oneshot [--image "<ref>"] --prompt -`
+- **Adopt an existing Codex Desktop/CLI thread** (`codex://threads/<uuid>` or `<uuid>`):
+  - Safe fork (default, never mutates original thread): `$prompt | python $py adopt --thread "codex://threads/<uuid>" --name <alias> --cwd "<dir>" [--worktree --with-diff] --model gpt-6.2-sol --effort medium --prompt -`
+  - In-place attach (`--mode resume`, omit `--prompt` for 0-token registration then `send <alias>`): `python $py adopt --thread "codex://threads/<uuid>" --name <alias> --mode resume [--cwd "<dir>"]`
 - **Follow-up / Review / Close / Update**:
   - `send <alias> [--with-diff] --prompt -` | `diff <alias>` | `close <alias> --archive-codex [--remove-worktree]`
   - `review --cwd "<dir>" --mode standard|adversarial --effort medium --uncommitted [--focus "..."]`

@@ -10,7 +10,7 @@
 
 - **Zero-Dependency Control Plane (`codex_agent.py`)**: Pure Python standard library. Automatically resolves the official local `codex` binary (including Windows Store / Codex Desktop App bundled `codex.exe` or `codex` on `PATH`).
 - **Smart Model & Reasoning Effort Routing**: Dynamically inspects your local Codex models (`codex_agent.py models`) and routes simple / standard / complex / review tasks across tiers while capping default reasoning effort at `low`/`medium`.
-- **Turn-Based Multi-Round Sessions (`spawn` / `send` / `fork`)**: Start named subagents, continue conversations with exact session continuity, or fork an idle session into an isolated Git worktree.
+- **Turn-Based Multi-Round Sessions (`spawn` / `send` / `fork` / `adopt`)**: Start named subagents, continue conversations with exact session continuity, fork an idle session into an isolated Git worktree, or adopt an existing local Codex Desktop/CLI thread (`codex://threads/<uuid>`) via safe `fork` (default) or in-place `resume`.
 - **Parallel Multi-Subagent Unified Return (`batch`)**: Launch multiple independent Codex subagents concurrently under a single background command (`codex_agent.py batch --spec -`) and wake Antigravity **once** after all workers finish — cutting wall time and eliminating fragmented intermediate wakeups.
 - **Opportunistic Async Parallel Overlap**: Encourages Antigravity to background heavy Codex runs (`WaitMsBeforeAsync: 500`) and advance already-planned independent work (keeping the main conversation's prefix cache naturally warm) while strictly forbidding invented busywork or polling.
 - **Single-Layer `PreInvocation` Compact Gate (`180s + 200k`)**: Automatically pauses right before the main model wakes up on a Codex return when wait time exceeds **180s** AND context is **>= 200k tokens** (deduplicated across parallel workers), letting you compact cheaply (e.g., switch to Flash → `/compact` → switch back) or continue immediately with zero wasted cold-read tokens.
@@ -70,6 +70,8 @@ All configuration is done via environment variables so your plugin Git working t
 | `CODEX_SUBAGENT_COMPACT_GATE` | `on` | Single-layer `PreInvocation` compact gate on Codex return: `on` or `off` |
 | `CODEX_SUBAGENT_COMPACT_GATE_SECONDS` | `180` | Minimum wait duration (seconds) before the compact gate can trigger |
 | `CODEX_SUBAGENT_COMPACT_GATE_TOKENS` | `200000` | Minimum context token count before the compact gate can trigger |
+| `CODEX_SUBAGENT_COMPACT_GATE_DEBUG` | `off` | Set `1`/`true`/`on` to also record normal `allow` events in the bounded diagnostic log (`hook_state/compact_gate_diag.jsonl`; records sanitized conversation key and timing/scan metadata only — no prompts or transcript content) |
+| `CODEX_SUBAGENT_DEFAULT_TIMEOUT` | `1800` | Default per-turn hard timeout in seconds for `spawn`/`send`/`fork`/`adopt`/`review` (`0` = unlimited) |
 
 ---
 

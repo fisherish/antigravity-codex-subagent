@@ -28,6 +28,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -164,7 +166,22 @@ def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
 
     rc_l, out_l = run_cli(ca, ["--state-dir", str(state_dir), "list", "--all"])
     assert rc_l == 0 and json.loads(out_l)["count"] == 0
-    print("[PASS] T1: --oneshot + --worktree guardrails & --diff-max-chars validation")
+
+    # Default turn timeout is 1800s (30 min) across all turn commands, and honors CODEX_SUBAGENT_DEFAULT_TIMEOUT
+    clean_timeout_env = {k: v for k, v in os.environ.items() if k != "CODEX_SUBAGENT_DEFAULT_TIMEOUT"}
+    with mock.patch.dict(os.environ, clean_timeout_env, clear=True):
+        parser_def = ca.build_parser()
+        assert parser_def.parse_args(["spawn", "--name", "a", "--cwd", str(repo)]).timeout == 1800
+        assert parser_def.parse_args(["send", "a"]).timeout == 1800
+        assert parser_def.parse_args(["fork", "a", "--new-name", "b"]).timeout == 1800
+        assert parser_def.parse_args(["adopt", "--thread", "01a230a6-269b-76d0-81ac-8cd8f108fddf", "--name", "c"]).timeout == 1800
+        assert parser_def.parse_args(["review", "--cwd", str(repo)]).timeout == 1800
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_DEFAULT_TIMEOUT": "2400"}):
+        assert ca.build_parser().parse_args(["spawn", "--name", "a", "--cwd", str(repo)]).timeout == 2400
+    with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_DEFAULT_TIMEOUT": "0"}):
+        assert ca.build_parser().parse_args(["adopt", "--thread", "01a230a6-269b-76d0-81ac-8cd8f108fddf", "--name", "c"]).timeout == 0
+
+    print("[PASS] T1: --oneshot + --worktree guardrails, --diff-max-chars & 1800s default timeout validation")
 
 
 def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
@@ -813,6 +830,719 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
     print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch, >512KiB tail & unreadable guard, deferred pending consumption, lastUserInput/ID edges, replay, multi-worker state preservation)")
 
 
+def test_compact_gate_transition(ca) -> None:
+    marker = {"pending": True, "completed_epoch": 999, "inflight": {}, "runs": []}
+    original = dict(marker)
+    transcript = {
+        **ca._empty_compact_gate_transcript(),
+        "status": "planner_found", "found": True,
+        "planner_step": 5, "planner_epoch": 700, "context_tokens": 200000,
+    }
+    next_marker, response, mutated, reason = ca._decide_compact_gate_transition(
+        marker, {"lastUserInputId": "old"}, transcript, 1000, 180, 200000
+    )
+    assert mutated and reason == "threshold_exceeded"
+    assert response["terminationBehavior"] == "terminate"
+    assert next_marker["paused_planner_step"] == 5 and not next_marker["pending"]
+    assert marker == original
+
+    unchanged, response, mutated, reason = ca._decide_compact_gate_transition(
+        next_marker, {}, ca._empty_compact_gate_transcript(), 1001, 180, 200000
+    )
+    assert unchanged == next_marker and not mutated and reason == "paused_latch"
+    assert response["terminationBehavior"] == "terminate"
+
+    released, response, mutated, reason = ca._decide_compact_gate_transition(
+        next_marker, {"lastUserInputId": "new"}, transcript, 1002, 180, 200000
+    )
+    assert mutated and response == {} and reason == "observed_user_action"
+    assert released["paused_planner_step"] is None and released["user_released_planner_step"] == 5
+    assert next_marker["paused_planner_step"] == 5
+
+
+def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
+    state_dir = tmp / "isolated-gate-state"
+    log = state_dir / "hook_state" / "compact_gate_diag.jsonl"
+    test_env = {
+        "CODEX_SUBAGENT_COMPACT_GATE": "on",
+        "CODEX_SUBAGENT_COMPACT_GATE_SECONDS": "180",
+        "CODEX_SUBAGENT_COMPACT_GATE_TOKENS": "200000",
+        "CODEX_SUBAGENT_COMPACT_GATE_DEBUG": "off",
+    }
+
+    def evaluate(payload):
+        return ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=1000)
+
+    def entries():
+        return [json.loads(line) for line in log.read_text(encoding="ascii").splitlines()]
+
+    with mock.patch.dict(os.environ, test_env):
+        payloads = []
+        for conv_id in ("conversation-a", "conversation-b"):
+            transcript = tmp / f"{conv_id}-private-path.jsonl"
+            transcript.write_text(json.dumps({
+                "type": "PLANNER_RESPONSE", "step_index": 5,
+                "created_at": "1970-01-01T00:11:40Z", "input_tokens": 200000,
+            }) + "\n", encoding="utf-8")
+            ca._record_compact_gate_completion(
+                state_dir, runs=[], conversation_id=conv_id, now_epoch=999
+            )
+            payloads.append({
+                "conversationId": conv_id, "transcriptPath": str(transcript),
+                "lastUserInput": "private-user-text",
+            })
+        payload_a, payload_b = payloads
+        entered_scan = threading.Event()
+        release_scan = threading.Event()
+        inspect = ca._inspect_transcript_for_compact_gate
+
+        def inspect_with_block(path):
+            if path == pathlib.Path(payload_a["transcriptPath"]):
+                entered_scan.set()
+                if not release_scan.wait(5):
+                    raise TimeoutError("test scan was not released")
+            return inspect(path)
+
+        with mock.patch.object(ca, "_inspect_transcript_for_compact_gate", inspect_with_block):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                future_a = pool.submit(evaluate, payload_a)
+                try:
+                    assert entered_scan.wait(3), "conversation A did not begin scanning"
+                    future_b = pool.submit(evaluate, payload_b)
+                    assert future_b.result(timeout=1)["terminationBehavior"] == "terminate"
+                    assert not future_a.done()
+                finally:
+                    release_scan.set()
+                assert future_a.result(timeout=3)["terminationBehavior"] == "terminate"
+
+        assert all(entry["outcome"] == "gate_pause" for entry in entries())
+        assert len(entries()) == 2
+        assert (log.parent / "compact_gate_conversation-a.lock").is_file()
+        assert evaluate(payload_b)["terminationBehavior"] == "terminate"
+        assert entries()[-1]["outcome"] == "still_paused"
+
+        with ca._hook_state_lock(state_dir, payload_a["conversationId"]):
+            assert evaluate(payload_a) == {}
+        assert entries()[-1]["reason"] == "lock_busy"
+
+        marker_path = ca._compact_gate_marker_path(state_dir, payload_a["conversationId"])
+        marker_path.write_text("{ private-marker-text", encoding="utf-8")
+        assert evaluate(payload_a) == {}
+        assert entries()[-1]["reason"] == "corrupt_marker"
+        for entry in entries()[-2:]:
+            assert entry["outcome"] == "fail_open_error" and entry["error_type"]
+        raw_log = log.read_text(encoding="ascii")
+        for sensitive in ("private-user-text", "private-marker-text", "private-path", "transcriptPath"):
+            assert sensitive not in raw_log
+
+        ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+        transcript = pathlib.Path(payload_a["transcriptPath"])
+        transcript.write_text('{"type":"USER_INPUT","text":"private-transcript-text"}\n', encoding="utf-8")
+        assert evaluate(payload_a) == {}
+        assert log.read_text(encoding="ascii") == raw_log
+
+        with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE_DEBUG": "true"}):
+            ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+            assert evaluate(payload_a) == {}
+        allowed = entries()[-1]
+        assert allowed["outcome"] == "allow" and allowed["reason"] == "observed_user_action"
+        assert allowed["scanned_bytes"] == transcript.stat().st_size
+        assert allowed["elapsed_ms"] >= 0 and allowed["tr_status"] == "observed_user_action"
+        assert "private-transcript-text" not in log.read_text(encoding="ascii")
+        assert set(allowed) == {"ts", "conv_key", "outcome", "reason", "elapsed_ms", "scanned_bytes", "tr_status"}
+
+        ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+        with mock.patch.object(ca, "_inspect_transcript_for_compact_gate",
+                               side_effect=RuntimeError("private-exception-message")):
+            rc, out = run_cli(ca, ["--state-dir", str(state_dir), "hook", "pre-invocation"],
+                              stdin_text=json.dumps(payload_a))
+        assert rc == 0 and json.loads(out) == {}
+        assert entries()[-1]["reason"] == "unhandled_error"
+        assert entries()[-1]["error_type"] == "RuntimeError"
+        assert "private-exception-message" not in log.read_text(encoding="ascii")
+
+        # Exercise repeated trimming with the same code path and a smaller byte budget.
+        with mock.patch.object(ca, "_COMPACT_GATE_DIAG_MAX_BYTES", 512):
+            for index in range(8):
+                conv_id = f"rotation-{index}"
+                ca._compact_gate_marker_path(state_dir, conv_id).write_text("{", encoding="utf-8")
+                assert evaluate({**payload_a, "conversationId": conv_id}) == {}
+                assert log.stat().st_size <= 512
+                assert entries()[-1]["reason"] == "corrupt_marker"
+            assert [entry["conv_key"] for entry in entries()] == ["rotation-6", "rotation-7"]
+
+    print("[PASS] T5 additional: pure transition, cross-conversation locking, fail-open diagnostics and log cap")
+
+
+def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
+    state_dir = tmp / "state_adopt"
+    codex_home = tmp / "codex_home"
+    sess_dir = codex_home / "sessions" / "2026" / "12" / "01"
+    arch_dir = codex_home / "archived_sessions"
+    sess_dir.mkdir(parents=True)
+    arch_dir.mkdir(parents=True)
+
+    repo = tmp / "repo_adopt"
+    init_git_repo(repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git(repo, "add", "app.py")
+    git(repo, "commit", "-m", "init")
+
+    tid_active = "01a230a6-269b-76d0-81ac-8cd8f108fddf"
+    tid_archived = "01a230a6-269b-76d0-81ac-8cd8f108aaaa"
+    tid_missing = "01a230a6-269b-76d0-81ac-8cd8f108bbbb"
+
+    rollout_active = sess_dir / f"rollout-2026-12-01T16-08-44-{tid_active}.jsonl"
+    rollout_active.write_text(
+        json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": tid_active,
+                    "cwd": str(repo),
+                    "originator": "Codex Desktop",
+                    "source": "vscode",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rollout_archived = arch_dir / f"rollout-2026-12-01T10-00-00-{tid_archived}.jsonl"
+    rollout_archived.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": tid_archived, "cwd": str(repo)}}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1) Thread reference parser accepts codex://threads/<uuid> and bare UUID; rejects bad refs
+    assert ca._parse_external_thread_ref(f"codex://threads/{tid_active.upper()}/") == tid_active
+    assert ca._parse_external_thread_ref(tid_active) == tid_active
+    try:
+        ca._parse_external_thread_ref("not-a-uuid")
+        raise AssertionError("expected ValueError for invalid thread ref")
+    except ValueError:
+        pass
+
+    with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+        # 2) Validation guardrails: missing thread, archived thread, fork without prompt, resume with worktree
+        rc_miss, out_miss = run_cli(
+            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_missing, "--name", "ext-miss", "--prompt", "hi"]
+        )
+        assert rc_miss == 2 and json.loads(out_miss)["error"] == "external_thread_not_found", out_miss
+
+        rc_arch, out_arch = run_cli(
+            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_archived, "--name", "ext-arch", "--prompt", "hi"]
+        )
+        assert rc_arch == 2 and json.loads(out_arch)["error"] == "external_thread_archived", out_arch
+
+        rc_np, out_np = run_cli(
+            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_active, "--name", "ext-np", "--mode", "fork"]
+        )
+        assert rc_np == 2 and json.loads(out_np)["error"] == "adopt_fork_requires_prompt", out_np
+
+        rc_rwt, out_rwt = run_cli(
+            ca,
+            [
+                "--state-dir",
+                str(state_dir),
+                "adopt",
+                "--thread",
+                tid_active,
+                "--name",
+                "ext-rwt",
+                "--mode",
+                "resume",
+                "--worktree",
+            ],
+        )
+        assert rc_rwt == 2 and json.loads(out_rwt)["error"] == "adopt_resume_disallows_worktree", out_rwt
+
+        # 3) Safe default mode=fork with codex://threads/<uuid>, --with-diff, --oneshot (inherits rollout cwd!)
+        captured_cmds: list[list[str]] = []
+        fake_fork_sid = "01a230a6-9999-76d0-81ac-8cd8f108ffff"
+
+        def _make_capturing_turn(ret_sid: str, mutate_file: str | None = None):
+            def _turn(
+                *,
+                state_dir,
+                codex_exe,
+                run_id,
+                run_path,
+                run_record,
+                cmd,
+                exec_cwd,
+                stdin_prompt,
+                events_path,
+                stderr_path,
+                report_path,
+                schema_kind,
+                timeout_s,
+            ):
+                captured_cmds.append(list(cmd))
+                if mutate_file:
+                    (pathlib.Path(exec_cwd) / mutate_file).write_text("x = 2\n", encoding="utf-8")
+                run_record["state"] = "completed"
+                run_record["finished_at"] = ca.now_iso()
+                run_record["exit_code"] = 0
+                run_record["session_id"] = ret_sid
+                run_record["report_exists"] = True
+                run_record["report_valid"] = True
+                run_record["report"] = {
+                    "status": "done",
+                    "summary": "adopted run ok",
+                    "files_changed": [mutate_file] if mutate_file else [],
+                    "verification": [],
+                    "open_questions": [],
+                    "next_recommended_actions": [],
+                }
+                with ca.state_lock(state_dir):
+                    ca.atomic_write_json(run_path, run_record)
+                    ca.reconcile_state_locked(state_dir)
+                return run_record
+
+            return _turn
+
+        archive_calls: list[list[str]] = []
+        real_popen = ca.subprocess.Popen
+
+        class FakeArchiveProc:
+            pid = os.getpid()
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return ("ok", "")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_close_popen(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]) == "archive":
+                archive_calls.append(list(cmd))
+                return FakeArchiveProc()
+            return real_popen(cmd, *a, **kw)
+
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn(fake_fork_sid, "app.py")), \
+             mock.patch.object(ca, "_is_codex_session_already_archived", return_value=False), \
+             mock.patch.object(ca.subprocess, "Popen", side_effect=fake_close_popen), \
+             mock.patch.object(ca, "_resume_suspended_process", return_value=True), \
+             mock.patch.object(ca.WindowsKillOnCloseJob, "assign", return_value=True):
+            rc_f, out_f = run_cli(
+                ca,
+                [
+                    "--state-dir",
+                    str(state_dir),
+                    "adopt",
+                    "--thread",
+                    f"codex://threads/{tid_active}",
+                    "--name",
+                    "ext-fork-one",
+                    "--with-diff",
+                    "--oneshot",
+                    "--prompt",
+                    "implement fix",
+                ],
+            )
+        assert rc_f == 0, out_f
+        jf = parse_spawn_json(out_f)
+        assert jf["adopt_mode"] == "fork" and jf["adopted_thread_id"] == tid_active, jf
+        assert jf["session_id"] == fake_fork_sid and jf["session_id_distinct"] is True, jf
+        assert jf["source_originator"] == "Codex Desktop", jf
+        assert jf["oneshot_closed"] is True and " M app.py" in jf["diff_summary"]["status_short"], jf
+        assert "fork" in captured_cmds[-1] and tid_active in captured_cmds[-1], captured_cmds[-1]
+        # Forked thread (NOT original!) was archived via `codex archive <fake_fork_sid>`
+        assert any(fake_fork_sid in c and "archive" in c for c in archive_calls), archive_calls
+        assert not any(tid_active in c and "archive" in c for c in archive_calls), archive_calls
+
+        # 4) In-place mode=resume WITHOUT prompt -> 0-turn registration, then `send`, duplicate guard, & protected `close`
+        rc_reg, out_reg = run_cli(
+            ca,
+            [
+                "--state-dir",
+                str(state_dir),
+                "adopt",
+                "--thread",
+                f"codex://threads/{tid_active}",
+                "--name",
+                "ext-desktop",
+                "--mode",
+                "resume",
+            ],
+        )
+        assert rc_reg == 0, out_reg
+        jreg = json.loads(out_reg)
+        assert jreg["registered_only"] is True and jreg["session_id"] == tid_active, jreg
+
+        # Duplicate active in-place attach to the same thread is refused (exit 3)
+        rc_dup, out_dup = run_cli(
+            ca,
+            [
+                "--state-dir",
+                str(state_dir),
+                "adopt",
+                "--thread",
+                tid_active,
+                "--name",
+                "ext-desktop-dup",
+                "--mode",
+                "resume",
+            ],
+        )
+        assert rc_dup == 3 and json.loads(out_dup)["error"] == "external_thread_already_attached", out_dup
+
+        # `send` works immediately on the registered alias via `codex exec resume <tid_active>`
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn(tid_active)):
+            rc_s, out_s = run_cli(
+                ca,
+                ["--state-dir", str(state_dir), "send", "ext-desktop", "--prompt", "follow up"],
+            )
+        assert rc_s == 0, out_s
+        js = parse_spawn_json(out_s)
+        assert js["turn"] == 1 and js["session_id"] == tid_active, js
+        assert "resume" in captured_cmds[-1] and tid_active in captured_cmds[-1], captured_cmds[-1]
+
+        # `close --archive-codex` archives the alias in registry WITHOUT archiving the external Desktop thread!
+        archive_calls.clear()
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(ca.subprocess, "Popen", side_effect=fake_close_popen):
+            rc_cl, out_cl = run_cli(
+                ca,
+                ["--state-dir", str(state_dir), "close", "ext-desktop", "--archive-codex"],
+            )
+        assert rc_cl == 0, out_cl
+        jcl = json.loads(out_cl)
+        assert jcl["status"] == "archived" and jcl["codex_archived"] is False, jcl
+        assert jcl["codex_archive_skipped_reason"] == "external_resume_thread_protected", jcl
+        assert archive_calls == [], archive_calls
+
+        # 5) `fork --from-thread <uri> --new-name ...` works without a managed source alias
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn("01a230a6-8888-76d0-81ac-8cd8f108eeee")):
+            rc_ft, out_ft = run_cli(
+                ca,
+                [
+                    "--state-dir",
+                    str(state_dir),
+                    "fork",
+                    "--from-thread",
+                    f"codex://threads/{tid_active}",
+                    "--new-name",
+                    "ext-via-fork",
+                    "--prompt",
+                    "branch from desktop thread",
+                ],
+            )
+        assert rc_ft == 0, out_ft
+        jft = parse_spawn_json(out_ft)
+        assert jft["source_session_id"] == tid_active and jft["session_id_distinct"] is True, jft
+
+        # 6) Batch command builder supports action='adopt' and fork with 'from_thread'
+        cmd_ba, p_ba, lbl_ba = ca._build_batch_child_cmd(
+            {"action": "adopt", "thread": f"codex://threads/{tid_active}", "name": "b-adopt", "mode": "fork", "prompt": "do it"},
+            state_dir_override=str(state_dir),
+        )
+        assert lbl_ba == "b-adopt" and "adopt" in cmd_ba and "--thread" in cmd_ba and p_ba == "do it", cmd_ba
+        cmd_bf, p_bf, lbl_bf = ca._build_batch_child_cmd(
+            {"action": "fork", "from_thread": tid_active, "new_name": "b-fork", "prompt": "fork it"},
+            state_dir_override=str(state_dir),
+        )
+        assert lbl_bf == "b-fork" and "--from-thread" in cmd_bf and p_bf == "fork it", cmd_bf
+
+        # 7) P2 regression: --worktree-dir alone (without --worktree) enables isolated worktree in CLI and batch
+        custom_wt_dir = tmp / "custom_adopt_wt"
+        captured_exec_cwds: list[pathlib.Path] = []
+
+        def _capturing_wt_turn(**kw):
+            captured_exec_cwds.append(pathlib.Path(kw["exec_cwd"]).resolve())
+            return _make_capturing_turn("01a230a6-7777-76d0-81ac-8cd8f108dddd", "wt_only.txt")(**kw)
+
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(ca, "execute_codex_turn", side_effect=_capturing_wt_turn):
+            rc_wtd, out_wtd = run_cli(
+                ca,
+                [
+                    "--state-dir",
+                    str(state_dir),
+                    "adopt",
+                    "--thread",
+                    f"codex://threads/{tid_active}",
+                    "--name",
+                    "ext-wt-dir-only",
+                    "--mode",
+                    "fork",
+                    "--worktree-dir",
+                    str(custom_wt_dir),
+                    "--prompt",
+                    "work inside custom worktree dir",
+                ],
+            )
+        assert rc_wtd == 0, out_wtd
+        jwtd = parse_spawn_json(out_wtd)
+        assert captured_exec_cwds[-1] == custom_wt_dir.resolve(), captured_exec_cwds
+        assert pathlib.Path(jwtd["effective_cwd"]).resolve() == custom_wt_dir.resolve(), jwtd
+        assert jwtd["worktree_branch"], jwtd
+        # Original repo was NOT touched (wt_only.txt exists only in custom_wt_dir, not in repo)
+        assert (custom_wt_dir / "wt_only.txt").read_text(encoding="utf-8") == "x = 2\n"
+        assert not (repo / "wt_only.txt").exists()
+
+        # Clean up managed worktree created by test
+        run_cli(ca, ["--state-dir", str(state_dir), "close", "ext-wt-dir-only", "--remove-worktree", "--force-remove-worktree"])
+
+        # Same rule in batch: passing worktree_dir without worktree=True emits both --worktree and --worktree-dir
+        cmd_bwt, _, _ = ca._build_batch_child_cmd(
+            {
+                "action": "adopt",
+                "thread": tid_active,
+                "name": "b-adopt-wtdir",
+                "mode": "fork",
+                "worktree_dir": str(custom_wt_dir),
+                "prompt": "do it in wt",
+            },
+            state_dir_override=str(state_dir),
+        )
+        assert "--worktree" in cmd_bwt and "--worktree-dir" in cmd_bwt, cmd_bwt
+
+        # And resume + worktree_dir alone (without --worktree) is rejected
+        rc_rwd, out_rwd = run_cli(
+            ca,
+            [
+                "--state-dir",
+                str(state_dir),
+                "adopt",
+                "--thread",
+                tid_active,
+                "--name",
+                "ext-rwd",
+                "--mode",
+                "resume",
+                "--worktree-dir",
+                str(custom_wt_dir),
+            ],
+        )
+        assert rc_rwd == 2 and json.loads(out_rwd)["error"] == "adopt_resume_disallows_worktree", out_rwd
+
+        # 8) P2 regression: busy managed parent blocks all 3 fork entry points identically (alias, fork --from-thread, adopt --mode fork)
+        busy_state_dir = tmp / "state_busy_parent"
+        busy_run_id = "20261201-busy-parent-001"
+        _, live_ctime = ca.get_process_identity(os.getpid())
+        with ca.state_lock(busy_state_dir):
+            busy_run = {
+                "run_id": busy_run_id,
+                "kind": "spawn",
+                "schema_kind": "exec",
+                "agent_name": "busy-parent",
+                "role": "worker",
+                "turn": 1,
+                "state": "running",
+                "started_at": ca.now_iso(),
+                "finished_at": None,
+                "controller_pid": os.getpid(),
+                "controller_ctime": live_ctime,
+                "child_pid": None,
+                "child_ctime": None,
+                "cwd": str(repo),
+                "effective_cwd": str(repo),
+                "workspace_mode": "shared",
+                "model": "gpt-6.2-sol",
+                "effort": "low",
+                "session_id": tid_active,
+                "paths": {},
+            }
+            ca.atomic_write_json(busy_state_dir / "runs" / f"{busy_run_id}.json", busy_run)
+            ca.reconcile_state_locked(busy_state_dir)
+
+        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
+            rc_b1, out_b1 = run_cli(
+                ca,
+                ["--state-dir", str(busy_state_dir), "fork", "busy-parent", "--new-name", "child-alias", "--prompt", "go"],
+            )
+            rc_b2, out_b2 = run_cli(
+                ca,
+                ["--state-dir", str(busy_state_dir), "fork", "--from-thread", tid_active, "--new-name", "child-from-thread", "--prompt", "go"],
+            )
+            rc_b3, out_b3 = run_cli(
+                ca,
+                ["--state-dir", str(busy_state_dir), "adopt", "--thread", f"codex://threads/{tid_active}", "--name", "child-adopt-fork", "--mode", "fork", "--prompt", "go"],
+            )
+        jb1, jb2, jb3 = json.loads(out_b1), json.loads(out_b2), json.loads(out_b3)
+        assert rc_b1 == rc_b2 == rc_b3 == 3, (rc_b1, rc_b2, rc_b3)
+        assert jb1["error"] == jb2["error"] == jb3["error"] == "session_busy", (jb1, jb2, jb3)
+        assert jb1["active_run_id"] == jb2["active_run_id"] == jb3["active_run_id"] == busy_run_id, (jb1, jb2, jb3)
+
+        # 9) P3 regression: batch pre-validates adopt option combinations and prompt_file content BEFORE launching any job
+        blank_prompt_file = tmp / "blank_prompt.txt"
+        blank_prompt_file.write_text("   \n\t  \n", encoding="utf-8")
+        missing_prompt_file = tmp / "does_not_exist_prompt.txt"
+        valid_prompt_file = tmp / "valid_prompt.txt"
+        valid_prompt_file.write_text("run unit tests\n", encoding="utf-8")
+
+        # Positive control: readable non-empty prompt_file snapshots text into --prompt - (no TOCTOU re-read)
+        cmd_pf_ok, p_pf_ok, lbl_pf_ok = ca._build_batch_child_cmd(
+            {
+                "action": "adopt",
+                "thread": tid_active,
+                "name": "ok-pf-adopt",
+                "mode": "fork",
+                "prompt_file": str(valid_prompt_file),
+                "timeout": 0,
+            },
+            state_dir_override=str(state_dir),
+        )
+        assert lbl_pf_ok == "ok-pf-adopt" and "--prompt" in cmd_pf_ok and "--prompt-file" not in cmd_pf_ok, cmd_pf_ok
+        assert p_pf_ok == "run unit tests\n" and "--timeout" in cmd_pf_ok and cmd_pf_ok[cmd_pf_ok.index("--timeout") + 1] == "0", cmd_pf_ok
+
+        bad_adopt_cases = [
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-resume-wt", "mode": "resume", "worktree": True},
+                "adopt_resume_disallows_worktree",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-resume-wtdir", "mode": "resume", "worktree_dir": str(custom_wt_dir)},
+                "adopt_resume_disallows_worktree",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-mode", "mode": "teleport", "prompt": "hi"},
+                "invalid adopt mode",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-oneshot-noprompt", "mode": "resume", "oneshot": True},
+                "oneshot_requires_prompt",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-oneshot-wt", "mode": "fork", "oneshot": True, "worktree_dir": str(custom_wt_dir), "prompt": "hi"},
+                "oneshot_disallows_worktree",
+            ),
+            (
+                {"action": "adopt", "thread": "not-a-valid-uuid", "name": "bad-thread", "mode": "fork", "prompt": "hi"},
+                "invalid_thread_ref",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-blank-pf-fork", "mode": "fork", "prompt_file": str(blank_prompt_file)},
+                "adopt_fork_requires_prompt",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-blank-pf-oneshot", "mode": "resume", "oneshot": True, "prompt_file": str(blank_prompt_file)},
+                "oneshot_requires_prompt",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-missing-pf", "mode": "fork", "prompt_file": str(missing_prompt_file)},
+                "prompt_file not found",
+            ),
+            (
+                {"action": "spawn", "name": "bad-blank-pf-spawn", "cwd": str(repo), "prompt_file": str(blank_prompt_file)},
+                "empty or whitespace-only",
+            ),
+            # P2 regression: negative/non-integer timeout rejected upfront across all 5 batch actions
+            (
+                {"action": "spawn", "name": "bad-to-spawn", "cwd": str(repo), "timeout": -1, "prompt": "hi"},
+                "timeout must be >= 0",
+            ),
+            (
+                {"action": "send", "name": "bad-to-send", "timeout": -5, "prompt": "hi"},
+                "timeout must be >= 0",
+            ),
+            (
+                {"action": "fork", "from_thread": tid_active, "new_name": "bad-to-fork", "timeout": -1, "prompt": "hi"},
+                "timeout must be >= 0",
+            ),
+            (
+                {"action": "adopt", "thread": tid_active, "name": "bad-to-adopt", "mode": "fork", "timeout": -1, "prompt": "hi"},
+                "timeout must be >= 0",
+            ),
+            (
+                {"action": "review", "cwd": str(repo), "timeout": -1},
+                "timeout must be >= 0",
+            ),
+            (
+                {"action": "spawn", "name": "bad-bool-to", "cwd": str(repo), "timeout": True, "prompt": "hi"},
+                "timeout must be an integer >= 0",
+            ),
+            (
+                {"action": "spawn", "name": "bad-neg-dmc", "cwd": str(repo), "diff_max_chars": -1, "prompt": "hi"},
+                "diff_max_chars must be >= 0",
+            ),
+        ]
+        bad_adopt_cases.extend([
+            ({"action": "send", "name": "--help", "prompt": "hi"}, "name"),
+            ({"action": "review", "cwd": str(repo), "mode": "typo"}, "--mode"),
+            ({"action": "spawn", "name": "bad-effort", "cwd": str(repo), "prompt": "hi", "effort": "typo"}, "--effort"),
+        ])
+        for bad_job, expected_substr in bad_adopt_cases:
+            launched: list[int] = []
+
+            def _should_not_launch(index, job, **kw):
+                launched.append(index)
+                raise AssertionError("batch must reject invalid job before launching any worker")
+
+            spec = json.dumps(
+                {
+                    "jobs": [
+                        {"action": "spawn", "name": "valid-first-job", "cwd": str(repo), "prompt": "should not start"},
+                        bad_job,
+                    ]
+                }
+            )
+            with mock.patch.object(ca, "_run_batch_job", side_effect=_should_not_launch):
+                rc_bad, out_bad = run_cli(
+                    ca,
+                    ["--state-dir", str(state_dir), "batch", "--spec", "-"],
+                    stdin_text=spec,
+                )
+            jbad = json.loads(out_bad)
+            assert rc_bad == 2 and jbad["error"] == "invalid_batch_job" and jbad["index"] == 1, jbad
+            assert expected_substr in jbad["detail"], jbad
+            assert launched == [], launched
+
+        # 10) P3 regression: batch snapshots prompt_file during precheck and feeds stdin via --prompt - (immune to edit/delete while queued)
+        toctou_pf = tmp / "toctou_queued_prompt.txt"
+        toctou_pf.write_text("v1 verified snapshot\n", encoding="utf-8")
+        captured_batch_calls: list[tuple[list[str], str | None]] = []
+
+        def _fake_toctou_run(cmd, *, input=None, **kw):
+            captured_batch_calls.append((list(cmd), input))
+            if "job-first" in cmd and toctou_pf.exists():
+                # Simulate prompt_file being edited and then removed while job-second is waiting in queue
+                toctou_pf.write_text("v2 tampered prompt\n", encoding="utf-8")
+                toctou_pf.unlink()
+            name = cmd[cmd.index("--name") + 1] if "--name" in cmd else "unknown"
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f'RUN_ID=run-{name}\n{{"status":"done"}}\n', stderr=""
+            )
+
+        spec_toctou = json.dumps(
+            {
+                "jobs": [
+                    {"action": "spawn", "name": "job-first", "cwd": str(repo), "prompt": "first job"},
+                    {
+                        "action": "adopt",
+                        "thread": tid_active,
+                        "name": "job-second",
+                        "mode": "fork",
+                        "prompt_file": str(toctou_pf),
+                    },
+                ]
+            }
+        )
+        with mock.patch.object(ca.subprocess, "run", side_effect=_fake_toctou_run):
+            rc_tct, out_tct = run_cli(
+                ca,
+                ["--state-dir", str(state_dir), "batch", "--spec", "-", "--max-parallel", "1"],
+                stdin_text=spec_toctou,
+            )
+        assert rc_tct == 0, out_tct
+        assert not toctou_pf.exists()
+        assert len(captured_batch_calls) == 2
+        second_cmd, second_stdin = captured_batch_calls[1]
+        assert "--prompt" in second_cmd and "--prompt-file" not in second_cmd, second_cmd
+        assert second_stdin == "v1 verified snapshot\n", repr(second_stdin)
+
+    print("[PASS] T6: External Codex thread adoption (codex://threads URI, rollout discovery, mode=fork/resume, send, protected close, fork --from-thread, busy-parent guard, worktree-dir, batch precheck)")
+
+
 def main() -> int:
     ca = load_ca()
     with tempfile.TemporaryDirectory(prefix="codex_subagent_tests_") as td:
@@ -822,6 +1552,9 @@ def main() -> int:
         test_git_update_module(ca, tmp)
         test_batch_unified_return(ca, tmp)
         test_compact_gate_pre_invocation(ca, tmp)
+        test_compact_gate_transition(ca)
+        test_compact_gate_isolation_and_diagnostics(ca, tmp)
+        test_adopt_external_thread(ca, tmp)
     print("\nALL TESTS PASSED.")
     return 0
 

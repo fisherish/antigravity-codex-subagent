@@ -72,7 +72,7 @@ $prompt | python $py spawn --name <alias> --role "Image Generator" --cwd "<outpu
 - Agent names (`--name`) are immutable, Windows-safe lowercase unique identifiers matching `^[a-z0-9][a-z0-9_-]{0,63}$`.
 - Omit `--worktree` for read-only research or intentional shared-workspace edits.
 - Pass `--skip-git-check` when `--cwd` is not a Git repository (the controller also auto-detects non-Git dirs).
-- Pass `--timeout <seconds>` (default `300`, `0` = unlimited) for very long tasks.
+- Pass `--timeout <seconds>` (default `1800` / 30 min, configurable via `CODEX_SUBAGENT_DEFAULT_TIMEOUT`, `0` = unlimited) for extra-long tasks.
 
 ### Run multiple subagents in parallel with unified barrier return (`batch`)
 When dispatching 2 or more independent heavy Codex jobs, use `batch` so all workers run concurrently under one background command and wake Antigravity **once** when all finish (zero fragmented intermediate wakeups and a single deduplicated compact-gate check):
@@ -123,11 +123,26 @@ $prompt | python $py send <alias> --effort high --prompt -
 - If a prior controller crashed, timed out, or OS process queries fail (`state=termination_failed`, `orphan_child_alive=true`, or `child_liveness_status=unknown`), `send`/`fork`/`close` fail closed (`orphan_child_still_running` or `orphan_child_liveness_unknown`, exit code `3`) until the old process is positively confirmed dead. `--reclaim-orphan` ONLY terminates a process when a non-null `creation_time` was recorded AND `(pid, creation_time)` is positively verified as `alive`.
 - If a prior `close` crashed mid-mutation or failed rollback, the session enters blocking `close_needs_recovery` (`send`/`fork` refused with exit `3`) until explicitly inspected and recovered via retrying `close`.
 
-### Fork an idle session (`fork`)
-Branches an idle session into a new named agent with a distinct Codex `session_id` (optionally in a fresh `--worktree` or `--cwd`):
+### Fork an idle session or external Codex thread (`fork`)
+Branches an idle managed session (or an external Codex Desktop/CLI thread via `--from-thread`) into a new named agent with a distinct Codex `session_id` (optionally in a fresh `--worktree` or `--cwd`):
 ```powershell
 $prompt | python $py fork <source_alias> --new-name <fork_alias> --cwd "<repo_dir>" --worktree --model gpt-6.2-sol --effort medium --prompt -
+$prompt | python $py fork --from-thread "codex://threads/<uuid>" --new-name <fork_alias> --cwd "<repo_dir>" --worktree --model gpt-6.2-sol --effort medium --prompt -
 ```
+
+### Adopt an existing local Codex thread as a managed subagent (`adopt`)
+Turns any existing Codex Desktop or CLI thread (`<uuid>` or `codex://threads/<uuid>`) into a managed `codex-subagent` alias:
+```powershell
+# Safe default (--mode fork): branches from the existing thread without mutating the original Desktop thread
+$prompt | python $py adopt --thread "codex://threads/<uuid>" --name <alias> --cwd "<repo_dir>" [--worktree] [--with-diff] [--oneshot] --model gpt-6.2-sol --effort medium --prompt -
+
+# In-place attach (--mode resume): registers the exact thread under <alias> (omit --prompt for 0-token registration, ready for `send`/`fork`/`inspect`/`diff`/`close`)
+python $py adopt --thread "codex://threads/<uuid>" --name <alias> --mode resume [--cwd "<repo_dir>"]
+$prompt | python $py adopt --thread "codex://threads/<uuid>" --name <alias> --mode resume [--cwd "<repo_dir>"] --prompt -
+```
+- If `--cwd` is omitted, `adopt` (and `fork --from-thread`) automatically inherits the thread's recorded `cwd` from its local rollout file under `CODEX_HOME/sessions`.
+- Safety guard: for threads attached in-place (`--mode resume`), `close <alias> --archive-codex` archives the managed alias in registry while **protecting** the original Codex Desktop thread (skips `codex archive` unless `--force-archive-external` is explicitly passed).
+- `batch` also supports `"action": "adopt"` and `"from_thread"` on `"action": "fork"`.
 
 ### Read-only structured code review (`review`)
 Both modes run strictly read-only via `codex exec --output-schema review_report.schema.json` and return validated `verdict` + `findings`. Refs passed to `--base` or `--commit` are validated upfront via `git rev-parse --verify`, and `--base` anchors strictly to `git merge-base <base> HEAD`:
@@ -178,7 +193,7 @@ To protect the main Antigravity model from paying an expensive 200k+ cold prefix
 
 ## 4. Async Execution, Parallel Overlap & Missed-Notification Recovery
 
-1. Run `spawn`, `send`, `fork`, `review`, and `batch` via `run_command` with `NotificationTimeoutSeconds: 300`.
+1. Run `spawn`, `send`, `fork`, `adopt`, `review`, and `batch` via `run_command` with `NotificationTimeoutSeconds: 1800` (matches the 30-min default turn timeout so normal long tasks complete without premature timeout wakeups).
    - Use `WaitMsBeforeAsync: 500` when the current plan already has an independent, non-conflicting step Antigravity can advance while Codex works (overlapping execution and keeping the main cache warm).
    - Use `WaitMsBeforeAsync: 5000` (or `500`) and stop cleanly to wait for wakeup when the next step depends on Codex's output — never invent busywork or poll.
 2. The controller prints `RUN_ID=<id>` on stdout immediately before invoking Codex.
