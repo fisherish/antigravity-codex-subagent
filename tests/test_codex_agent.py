@@ -570,7 +570,20 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
     res_post_comp = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 321)
     assert res_post_comp.get("terminationBehavior") == "terminate" and "Still paused" in res_post_comp["injectSteps"][0]["errorMessage"]["userMessage"], res_post_comp
 
-    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, multi-worker dedup, user continue, checkpoint, env overrides)")
+    # 10) Paused handbrake latch blocks unrelated NON-Codex background wakeups (pending=False, inflight={})
+    # until the user explicitly replies or compacts!
+    payload_same_user = {**payload, "lastUserInput": ""}
+    res_non_codex = ca.evaluate_compact_gate(payload_same_user, state_dir=state_dir, now_epoch=base_epoch + 340)
+    assert res_non_codex.get("terminationBehavior") == "terminate" and "Still paused" in res_non_codex["injectSteps"][0]["errorMessage"]["userMessage"], res_non_codex
+
+    # User sends a new prompt ("继续") -> even before transcript.jsonl flushes USER_INPUT,
+    # changed lastUserInput immediately releases the latch and allows invocation!
+    payload_user_resume = {**payload, "lastUserInput": "继续"}
+    assert ca.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 345) == {}
+    # Latch is now cleared -> normal non-Codex turn passes cleanly
+    assert ca.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 350) == {}
+
+    print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch vs non-Codex wakeups, multi-worker dedup, user continue, checkpoint, env overrides)")
 
 
 def main() -> int:

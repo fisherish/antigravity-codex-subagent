@@ -7140,6 +7140,9 @@ def _record_compact_gate_inflight(
             "inflight": inflight,
             "last_gated_planner_step": existing.get("last_gated_planner_step"),
             "last_gated_epoch": existing.get("last_gated_epoch"),
+            "paused_planner_step": existing.get("paused_planner_step"),
+            "paused_last_user_input": existing.get("paused_last_user_input"),
+            "paused_runs": list(existing.get("paused_runs") or []),
         }
         atomic_write_json(marker_path, marker)
     return True
@@ -7170,6 +7173,8 @@ def _record_compact_gate_completion(
             inflight.pop(clear_inflight_key, None)
         prev_runs = list(existing.get("runs") or []) if existing.get("pending") else []
         merged_runs = (prev_runs + list(runs))[-8:]
+        paused_step = existing.get("paused_planner_step")
+        paused_runs = (list(existing.get("paused_runs") or []) + list(runs))[-8:] if paused_step is not None else []
         marker = {
             "conversation_id": conv_id,
             "pending": True,
@@ -7179,6 +7184,9 @@ def _record_compact_gate_completion(
             "inflight": inflight,
             "last_gated_planner_step": existing.get("last_gated_planner_step"),
             "last_gated_epoch": existing.get("last_gated_epoch"),
+            "paused_planner_step": paused_step,
+            "paused_last_user_input": existing.get("paused_last_user_input"),
+            "paused_runs": paused_runs,
         }
         atomic_write_json(marker_path, marker)
     return True
@@ -7287,7 +7295,12 @@ def evaluate_compact_gate(
         inflight = _prune_inflight(marker.get("inflight"), ts_now)
         has_pending = bool(marker.get("pending"))
         has_inflight = bool(inflight)
-        if not has_pending and not has_inflight:
+        paused_step = marker.get("paused_planner_step")
+        paused_last_input = marker.get("paused_last_user_input")
+        cur_last_input = str(payload.get("lastUserInput") or "")
+        has_paused_latch = paused_step is not None
+
+        if not has_pending and not has_inflight and not has_paused_latch:
             return {}
 
         completed_epoch = float(marker.get("completed_epoch") or 0.0)
@@ -7299,20 +7312,65 @@ def evaluate_compact_gate(
             # Consume pending flag immediately (strictly one-shot per completion).
             marker["pending"] = False
         marker["inflight"] = inflight
-        atomic_write_json(marker_path, marker)
 
-        if not pending_fresh and not has_inflight:
-            return {}
-
-        # Gather active run references from completed runs or still-inflight runs.
+        # Gather active run references from completed, paused, or still-inflight runs.
+        if not runs and marker.get("paused_runs"):
+            runs = list(marker.get("paused_runs") or [])
         if not runs and has_inflight:
             for item in inflight.values():
                 runs.extend(list(item.get("runs") or []))
 
         tr_raw = payload.get("transcriptPath")
         if not tr_raw:
+            atomic_write_json(marker_path, marker)
             return {}
         tr_info = _inspect_transcript_for_compact_gate(Path(str(tr_raw)))
+
+        # Release the paused handbrake latch as soon as the user compacts, sends any explicit
+        # message (even if transcript flush lags slightly behind lastUserInput), or the planner advances.
+        if has_paused_latch:
+            user_changed_prompt = (
+                paused_last_input is not None
+                and cur_last_input != str(paused_last_input)
+            )
+            latch_released = (
+                tr_info["compacted_since_planner"]
+                or tr_info["user_input_after_planner"]
+                or not tr_info["found"]
+                or tr_info["planner_step"] != paused_step
+                or user_changed_prompt
+            )
+            if latch_released:
+                marker["paused_planner_step"] = None
+                marker["paused_last_user_input"] = None
+                marker["paused_runs"] = []
+                atomic_write_json(marker_path, marker)
+                # User explicitly acted (replied or compacted) -> allow this invocation immediately.
+                return {}
+            # Still paused on the exact same planner step with no user action yet: block ANY
+            # background wakeup (other Codex runs, non-Codex run_command, subagents, or timers)
+            # with a paired errorMessage + terminate so the cold main model never stealth-wakes.
+            atomic_write_json(marker_path, marker)
+            run_refs = [
+                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
+                for r in runs[-4:]
+                if isinstance(r, dict) and r.get("run_id")
+            ]
+            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+            short_msg = (
+                "[codex-subagent] Still paused before cold read (waiting for /compact or '继续')."
+                f"{ref_suffix}"
+            )
+            return {
+                "injectSteps": [{"errorMessage": {"userMessage": short_msg}}],
+                "terminationBehavior": "terminate",
+            }
+
+        atomic_write_json(marker_path, marker)
+
+        if not pending_fresh and not has_inflight:
+            return {}
+
         if (
             tr_info["compacted_since_planner"]
             or tr_info["user_input_after_planner"]
@@ -7350,6 +7408,9 @@ def evaluate_compact_gate(
         if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
             marker["last_gated_planner_step"] = planner_step
             marker["last_gated_epoch"] = ts_now
+            marker["paused_planner_step"] = planner_step
+            marker["paused_last_user_input"] = cur_last_input
+            marker["paused_runs"] = runs[-8:]
             atomic_write_json(marker_path, marker)
 
             mins = elapsed_s / 60.0
