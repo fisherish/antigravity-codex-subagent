@@ -7328,9 +7328,24 @@ def evaluate_compact_gate(
             return {}
 
         # Deduplicate across multiple parallel subagents (or inflight timeout + later completion)
-        # before user responds: silently pause subsequent wakeups for the exact same planner step.
+        # before user responds: pause subsequent wakeups for the exact same planner step.
+        # NOTE: Antigravity requires `terminationBehavior: "terminate"` to be paired with an
+        # `errorMessage` step in `injectSteps` to actually halt the invocation.
         if planner_step is not None and last_gated_step is not None and planner_step == last_gated_step:
-            return {"terminationBehavior": "terminate"}
+            run_refs = [
+                f"{r.get('agent_name') or 'agent'}({r.get('run_id')})"
+                for r in runs[-4:]
+                if isinstance(r, dict) and r.get("run_id")
+            ]
+            ref_suffix = f" [runs: {', '.join(run_refs)}]" if run_refs else ""
+            short_msg = (
+                "[codex-subagent] Still paused before cold read (waiting for /compact or '继续')."
+                f"{ref_suffix}"
+            )
+            return {
+                "injectSteps": [{"errorMessage": {"userMessage": short_msg}}],
+                "terminationBehavior": "terminate",
+            }
 
         if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
             marker["last_gated_planner_step"] = planner_step

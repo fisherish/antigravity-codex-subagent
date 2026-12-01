@@ -511,10 +511,10 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
     assert "run-heavy-1" in msg and "220k" in msg, msg
 
     # 5) Multi-subagent deduplication: Worker 2 finishes 10s later on the SAME planner step (13) before user responds
-    # -> silently pauses without duplicate warning banner!
+    # -> pauses with compact notice (paired with errorMessage so Antigravity halts invocation reliably) without repeating the long banner!
     ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-2", "agent_name": "worker-2"}], conversation_id=conv_id, now_epoch=base_epoch + 9)
     res_dup = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 10)
-    assert res_dup == {"terminationBehavior": "terminate"}, res_dup
+    assert res_dup.get("terminationBehavior") == "terminate" and "Still paused" in res_dup["injectSteps"][0]["errorMessage"]["userMessage"], res_dup
 
     # 6) User replies "继续" directly without compacting -> pending is False & USER_INPUT after planner -> allow {}!
     write_tr([
@@ -568,7 +568,7 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         clear_inflight_key="run:run-long-1",
     )
     res_post_comp = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 321)
-    assert res_post_comp == {"terminationBehavior": "terminate"}, res_post_comp
+    assert res_post_comp.get("terminationBehavior") == "terminate" and "Still paused" in res_post_comp["injectSteps"][0]["errorMessage"]["userMessage"], res_post_comp
 
     print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, multi-worker dedup, user continue, checkpoint, env overrides)")
 
