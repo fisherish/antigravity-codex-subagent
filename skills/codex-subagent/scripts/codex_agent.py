@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -36,6 +37,8 @@ from typing import Any
 
 if os.name == "nt":
     import msvcrt
+else:
+    import fcntl
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_STATE_DIR = Path.home() / ".codex-subagent" / "state"
@@ -281,6 +284,16 @@ def inspect_process_state(
     if os.name != "nt":
         try:
             os.kill(int(pid), 0)
+            # On Linux, os.kill(pid, 0) succeeds for unreaped zombie processes; treat Z/X as dead.
+            proc_stat = Path(f"/proc/{int(pid)}/stat")
+            if proc_stat.is_file():
+                with contextlib.suppress(OSError):
+                    stat_txt = proc_stat.read_text(encoding="utf-8", errors="replace")
+                    rparen = stat_txt.rfind(")")
+                    if rparen != -1:
+                        parts = stat_txt[rparen + 1 :].split()
+                        if parts and parts[0] in ("Z", "X"):
+                            return ("dead", None, None)
             return ("alive", None, None)
         except ProcessLookupError:
             return ("dead", None, None)
@@ -466,13 +479,20 @@ def terminate_process_tree(pid: int | None, expected_ctime: int | None = None) -
         return True
     if status != "alive":
         return False
-    with contextlib.suppress(OSError):
-        os.kill(int(pid), 9)
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if is_process_confirmed_dead(pid, expected_ctime):
-            return True
-        time.sleep(0.1)
+    target_pid = int(pid)
+    # Terminate the whole POSIX process group when launched with start_new_session=True,
+    # falling back to single-PID signaling if pid is not a process group leader.
+    for sig, grace_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 4.0)):
+        try:
+            os.killpg(target_pid, sig)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.kill(target_pid, sig)
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if is_process_confirmed_dead(pid, expected_ctime):
+                return True
+            time.sleep(0.05)
     return is_process_confirmed_dead(pid, expected_ctime)
 
 
@@ -544,6 +564,8 @@ def state_lock(state_dir: Path, timeout_s: float = 30.0):
                 f.seek(0)
                 if os.name == "nt":
                     msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
                 break
             except OSError:
@@ -552,10 +574,13 @@ def state_lock(state_dir: Path, timeout_s: float = 30.0):
                 time.sleep(0.05)
         yield
     finally:
-        if acquired and os.name == "nt":
+        if acquired:
             with contextlib.suppress(OSError):
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                if os.name == "nt":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         f.close()
 
 
@@ -646,28 +671,34 @@ def resolve_codex_binary(state_dir: Path) -> Path:
             return cp
 
     if os.name == "nt":
-        ps_cmd = (
-            "Get-AppxPackage 'OpenAI.Codex' | "
-            "Sort-Object Version -Descending | "
-            "Select-Object -First 1 -ExpandProperty InstallLocation"
+        ps_exe = (
+            shutil.which("pwsh")
+            or shutil.which("powershell.exe")
+            or shutil.which("powershell")
         )
-        proc = subprocess.run(
-            ["pwsh", "-NoProfile", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-        )
-        loc = proc.stdout.strip()
-        if loc:
-            candidate = Path(loc) / "app" / "resources" / "codex.exe"
-            if candidate.is_file():
-                atomic_write_json(
-                    cache_path,
-                    {"codex_exe": str(candidate), "resolved_at": now_iso()},
-                )
-                return candidate
+        if ps_exe:
+            ps_cmd = (
+                "Get-AppxPackage 'OpenAI.Codex' | "
+                "Sort-Object Version -Descending | "
+                "Select-Object -First 1 -ExpandProperty InstallLocation"
+            )
+            proc = subprocess.run(
+                [ps_exe, "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+            loc = proc.stdout.strip()
+            if loc:
+                candidate = Path(loc) / "app" / "resources" / "codex.exe"
+                if candidate.is_file():
+                    atomic_write_json(
+                        cache_path,
+                        {"codex_exe": str(candidate), "resolved_at": now_iso()},
+                    )
+                    return candidate
 
     raise FileNotFoundError(
         "Unable to locate native codex.exe. Set CODEX_BIN or install OpenAI.Codex."
@@ -2499,6 +2530,8 @@ def execute_codex_turn(
                 popen_kwargs["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
                 )
+            else:
+                popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
             resumed_ok = not launch_suspended
             try:
@@ -5700,6 +5733,8 @@ def cmd_close(args: argparse.Namespace) -> int:
                 popen_kwargs["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
                 )
+            else:
+                popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
             resumed_ok = not launch_suspended
             try:
@@ -7455,6 +7490,7 @@ def _build_batch_child_cmd(
     job: dict[str, Any],
     *,
     state_dir_override: str | None,
+    default_diff_max_chars: int | None = None,
 ) -> tuple[list[str], str | None, str]:
     action = str(job.get("action") or "spawn").strip().lower()
     if action not in VALID_BATCH_ACTIONS:
@@ -7519,6 +7555,8 @@ def _build_batch_child_cmd(
                 job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch spawn job {name!r}"
             )
             cmd.extend(["--diff-max-chars", str(dmc_val)])
+        elif job.get("with_diff") and default_diff_max_chars is not None:
+            cmd.extend(["--diff-max-chars", str(default_diff_max_chars)])
         if job.get("oneshot"):
             cmd.append("--oneshot")
         prompt_file = str(job.get("prompt_file") or "").strip()
@@ -7567,6 +7605,8 @@ def _build_batch_child_cmd(
                 job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch send job {name!r}"
             )
             cmd.extend(["--diff-max-chars", str(dmc_val)])
+        elif job.get("with_diff") and default_diff_max_chars is not None:
+            cmd.extend(["--diff-max-chars", str(default_diff_max_chars)])
         if job.get("reclaim_orphan"):
             cmd.append("--reclaim-orphan")
         prompt_file = str(job.get("prompt_file") or "").strip()
@@ -7638,6 +7678,8 @@ def _build_batch_child_cmd(
                 job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch fork job {new_name!r}"
             )
             cmd.extend(["--diff-max-chars", str(dmc_val)])
+        elif job.get("with_diff") and default_diff_max_chars is not None:
+            cmd.extend(["--diff-max-chars", str(default_diff_max_chars)])
         prompt_file = str(job.get("prompt_file") or "").strip()
         if prompt_file:
             prompt_text = _validate_batch_prompt_file(
@@ -7726,6 +7768,8 @@ def _build_batch_child_cmd(
                 job["diff_max_chars"], field_name="diff_max_chars", job_desc=f"batch adopt job {name!r}"
             )
             cmd.extend(["--diff-max-chars", str(dmc_val)])
+        elif job.get("with_diff") and default_diff_max_chars is not None:
+            cmd.extend(["--diff-max-chars", str(default_diff_max_chars)])
         if job.get("oneshot"):
             cmd.append("--oneshot")
         if has_prompt:
@@ -7795,6 +7839,7 @@ def _run_batch_job(
     *,
     state_dir_override: str | None,
     prepared: tuple[list[str], str | None, str] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     action = str(job.get("action") or "spawn").strip().lower()
     t0 = time.monotonic()
@@ -7805,15 +7850,46 @@ def _run_batch_job(
     env = dict(os.environ)
     env["CODEX_SUBAGENT_IN_BATCH"] = "1"
     env.setdefault("PYTHONUTF8", "1")
-    cp = subprocess.run(
-        cmd,
-        input=prompt_text,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    run_kwargs: dict[str, Any] = {
+        "input": prompt_text,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            return {
+                "index": index,
+                "action": action,
+                "name": label,
+                "exit_code": 124,
+                "ok": False,
+                "run_id": None,
+                "elapsed_seconds": 0.0,
+                "result": None,
+                "error": "batch_timeout_exceeded_before_start",
+            }
+        run_kwargs["timeout"] = remaining
+    try:
+        cp = subprocess.run(cmd, **run_kwargs)
+    except subprocess.TimeoutExpired as exc:
+        elapsed = round(time.monotonic() - t0, 3)
+        stdout_text = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
+        run_id, parsed = _parse_child_cli_output(stdout_text)
+        return {
+            "index": index,
+            "action": action,
+            "name": label,
+            "exit_code": 124,
+            "ok": False,
+            "run_id": run_id,
+            "elapsed_seconds": elapsed,
+            "result": parsed,
+            "error": f"batch_timeout_after_{elapsed}s",
+        }
     elapsed = round(time.monotonic() - t0, 3)
     run_id, parsed = _parse_child_cli_output(cp.stdout or "")
     entry: dict[str, Any] = {
@@ -7869,13 +7945,30 @@ def cmd_batch(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "invalid_max_parallel", "detail": "--max-parallel must be >= 1"}, ensure_ascii=False))
         return 2
 
+    diff_budget = getattr(args, "diff_budget_chars", None)
+    per_job_diff_max: int | None = None
+    if diff_budget is not None:
+        auto_diff_jobs = sum(
+            1
+            for j in jobs
+            if str(j.get("action") or "spawn").strip().lower() in ("spawn", "send", "fork", "adopt")
+            and bool(j.get("with_diff"))
+            and j.get("diff_max_chars") is None
+        )
+        if auto_diff_jobs > 0:
+            per_job_diff_max = diff_budget // auto_diff_jobs
+
     # Validate every job upfront and capture immutable command/prompt snapshots before launching any subprocess.
     seen_targets: set[str] = set()
     child_parser = build_parser(_BatchPreflightParser)
     prepared_jobs: list[tuple[list[str], str | None, str]] = []
     for idx, job in enumerate(jobs):
         try:
-            prepared_entry = _build_batch_child_cmd(job, state_dir_override=args.state_dir)
+            prepared_entry = _build_batch_child_cmd(
+                job,
+                state_dir_override=args.state_dir,
+                default_diff_max_chars=per_job_diff_max,
+            )
             child_cmd, _, label = prepared_entry
             child_parser.parse_args(child_cmd[2:])  # Skip Python executable and script path.
         except ValueError as exc:
@@ -7921,6 +8014,12 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 ],
             )
     t_batch = time.monotonic()
+    batch_timeout = getattr(args, "timeout", None)
+    deadline_monotonic = (
+        t_batch + float(batch_timeout)
+        if batch_timeout is not None and int(batch_timeout) > 0
+        else None
+    )
     results_by_index: dict[int, dict[str, Any]] = {}
     workers = min(max_parallel, len(jobs))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -7931,6 +8030,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 job,
                 state_dir_override=args.state_dir,
                 prepared=prepared_jobs[idx],
+                deadline_monotonic=deadline_monotonic,
             ): idx
             for idx, job in enumerate(jobs)
         }
@@ -7972,7 +8072,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 clear_inflight_key=batch_inflight_key,
             )
 
-    summary = {
+    summary: dict[str, Any] = {
         "command": "batch",
         "total_jobs": len(ordered),
         "succeeded": succeeded,
@@ -7980,6 +8080,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         "elapsed_seconds": batch_elapsed,
         "results": ordered,
     }
+    if diff_budget is not None:
+        summary["diff_budget_chars"] = diff_budget
+        summary["per_job_diff_max_chars"] = per_job_diff_max
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if failed == 0 else 1
 
@@ -8614,6 +8717,115 @@ def cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
     return 0
 
 
+
+# ---------------------------------------------------------------------------
+# Historical Run & Log Garbage Collection (`gc`)
+# ---------------------------------------------------------------------------
+
+DEFAULT_GC_OLDER_THAN_DAYS = 14.0
+_GC_NON_TERMINAL_STATES = frozenset(
+    {"running", "closing", "termination_failed", "close_needs_recovery"}
+)
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    """Safely archive old terminal run journals (and optionally logs) out of active state/runs.
+
+    Preserves:
+      - all runs belonging to active (non-archived) sessions
+      - all non-terminal runs or runs with live/unknown orphan children
+      - any terminal run newer than `--older-than-days`
+    """
+    older_than_days = float(args.older_than_days)
+    if older_than_days < 0:
+        print(
+            json.dumps(
+                {"error": "invalid_older_than_days", "detail": "--older-than-days must be >= 0"},
+                ensure_ascii=False,
+            )
+        )
+        return 2
+
+    dry_run = bool(args.dry_run)
+    include_logs = bool(args.include_logs)
+    state_dir = get_state_dir(args.state_dir)
+    runs_dir = state_dir / "runs"
+    logs_dir = state_dir / "logs"
+    runs_archive_dir = runs_dir / "archive"
+    logs_archive_dir = logs_dir / "archive"
+    now_epoch = time.time()
+    cutoff_epoch = now_epoch - (older_than_days * 86400.0)
+
+    archived_runs: list[str] = []
+    archived_logs: list[str] = []
+    skipped_active_session = 0
+    skipped_non_terminal = 0
+    skipped_recent = 0
+
+    with state_lock(state_dir):
+        reg = reconcile_state_locked(state_dir)
+        sessions = reg.get("sessions") if isinstance(reg, dict) else {}
+        active_agents = {
+            name
+            for name, sess in (sessions.items() if isinstance(sessions, dict) else ())
+            if isinstance(sess, dict) and not bool(sess.get("archived"))
+        }
+
+        for rp in sorted(runs_dir.glob("*.json")):
+            run = read_run_journal_strict(rp)
+            if not isinstance(run, dict):
+                continue
+            run_id = str(run.get("run_id") or rp.stem)
+            rstate = str(run.get("state") or "")
+            if rstate in _GC_NON_TERMINAL_STATES or run.get("orphan_child_alive"):
+                skipped_non_terminal += 1
+                continue
+
+            agent_name = str(run.get("agent_name") or "")
+            if agent_name and agent_name != "_reviews" and agent_name in active_agents:
+                skipped_active_session += 1
+                continue
+
+            ts_epoch = _parse_iso_utc_epoch(run.get("finished_at"))
+            if ts_epoch is None:
+                ts_epoch = _parse_iso_utc_epoch(run.get("started_at"))
+            if ts_epoch is None:
+                with contextlib.suppress(OSError):
+                    ts_epoch = rp.stat().st_mtime
+            if ts_epoch is None or ts_epoch > cutoff_epoch:
+                skipped_recent += 1
+                continue
+
+            archived_runs.append(run_id)
+            if not dry_run:
+                runs_archive_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(rp, runs_archive_dir / rp.name)
+
+            if include_logs and logs_dir.is_dir():
+                for lp in sorted(logs_dir.glob(f"{run_id}.*")):
+                    if not lp.is_file():
+                        continue
+                    archived_logs.append(lp.name)
+                    if not dry_run:
+                        logs_archive_dir.mkdir(parents=True, exist_ok=True)
+                        os.replace(lp, logs_archive_dir / lp.name)
+
+    out = {
+        "command": "gc",
+        "dry_run": dry_run,
+        "older_than_days": older_than_days,
+        "include_logs": include_logs,
+        "archived_run_count": len(archived_runs),
+        "archived_runs": archived_runs,
+        "archived_log_count": len(archived_logs),
+        "skipped_active_session": skipped_active_session,
+        "skipped_non_terminal": skipped_non_terminal,
+        "skipped_recent": skipped_recent,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
@@ -8947,7 +9159,42 @@ def build_parser(parser_class: type[argparse.ArgumentParser] = argparse.Argument
         default=DEFAULT_BATCH_MAX_PARALLEL,
         help=f"Maximum concurrent subagents (default: {DEFAULT_BATCH_MAX_PARALLEL})",
     )
+    p_batch.add_argument(
+        "--diff-budget-chars",
+        type=_non_negative_int,
+        default=None,
+        help="Optional total inline diff char budget split evenly across with_diff jobs lacking explicit diff_max_chars",
+    )
+    p_batch.add_argument(
+        "--timeout",
+        type=_non_negative_int,
+        default=None,
+        help="Optional batch-level wall-clock timeout in seconds (0 or omitted = unlimited)",
+    )
     p_batch.set_defaults(func=cmd_batch)
+
+    # gc (safe archival of old terminal runs/logs)
+    p_gc = sub.add_parser(
+        "gc",
+        help="Safely archive old terminal run journals (and optionally logs) out of active runs/ to keep reconciliation fast",
+    )
+    p_gc.add_argument(
+        "--older-than-days",
+        type=float,
+        default=DEFAULT_GC_OLDER_THAN_DAYS,
+        help=f"Archive terminal runs older than N days (default: {DEFAULT_GC_OLDER_THAN_DAYS})",
+    )
+    p_gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report eligible runs/logs without moving files",
+    )
+    p_gc.add_argument(
+        "--include-logs",
+        action="store_true",
+        help="Also move matching logs/<run_id>.* files into logs/archive/",
+    )
+    p_gc.set_defaults(func=cmd_gc)
 
     # hook (Antigravity lifecycle hook handlers)
     p_hook = sub.add_parser("hook", help="Internal Antigravity lifecycle hook handlers")

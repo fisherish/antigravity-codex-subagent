@@ -23,6 +23,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import time
 import os
 import pathlib
 import subprocess
@@ -1543,6 +1544,227 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
     print("[PASS] T6: External Codex thread adoption (codex://threads URI, rollout discovery, mode=fork/resume, send, protected close, fork --from-thread, busy-parent guard, worktree-dir, batch precheck)")
 
 
+
+def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
+    root = tmp / "t7"
+    state_dir = root / "state"
+    repo = root / "repo"
+    init_git_repo(repo)
+
+    # 1) POSIX state_lock enforces mutual exclusion across separate file descriptors
+    if os.name != "nt":
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with ca.state_lock(state_dir, timeout_s=1.0):
+            raised = False
+            try:
+                with ca.state_lock(state_dir, timeout_s=0.12):
+                    pass
+            except TimeoutError:
+                raised = True
+            assert raised, "POSIX state_lock must block concurrent acquisition"
+
+    # 2) Windows resolve_codex_binary falls back from pwsh to powershell.exe
+    fake_install = root / "codex_app"
+    fake_codex = fake_install / "app" / "resources" / "codex.exe"
+    fake_codex.parent.mkdir(parents=True, exist_ok=True)
+    fake_codex.write_text("", encoding="utf-8")
+    seen_ps_cmds: list[list[str]] = []
+
+    def _fake_which(name: str):
+        if name == "powershell.exe":
+            return r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        return None
+
+    def _fake_ps_run(cmd, **kw):
+        seen_ps_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(fake_install) + "\n", stderr="")
+
+    native_path_cls = pathlib.PosixPath if os.name != "nt" else pathlib.WindowsPath
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(ca, "Path", native_path_cls),
+        mock.patch.object(ca.os, "name", "nt"),
+        mock.patch.object(ca.shutil, "which", side_effect=_fake_which),
+        mock.patch.object(ca.subprocess, "run", side_effect=_fake_ps_run),
+    ):
+        os.environ.pop("CODEX_BIN", None)
+        resolved = ca.resolve_codex_binary(root / "win_state")
+    assert resolved == fake_codex, resolved
+    assert len(seen_ps_cmds) == 1 and seen_ps_cmds[0][0].endswith("powershell.exe"), seen_ps_cmds
+
+    # 3) POSIX terminate_process_tree kills entire process group (leader + child)
+    if os.name != "nt":
+        child_pid_file = root / "grandchild.pid"
+        leader = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, subprocess, sys, time; "
+                    f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                    f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+                    "time.sleep(60)"
+                ),
+            ],
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not child_pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert child_pid_file.is_file(), "grandchild pid file was not created"
+            grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            assert ca.terminate_process_tree(leader.pid, None) is True
+            leader.wait(timeout=5)
+            # Reap/verify grandchild is also gone (killed via os.killpg)
+            gc_dead = False
+            gc_deadline = time.monotonic() + 3.0
+            while time.monotonic() < gc_deadline:
+                if ca.is_process_confirmed_dead(grandchild_pid):
+                    gc_dead = True
+                    break
+                time.sleep(0.05)
+            assert gc_dead, f"grandchild pid {grandchild_pid} survived terminate_process_tree"
+        finally:
+            with contextlib.suppress(Exception):
+                leader.kill()
+                leader.wait(timeout=2)
+
+    # 4) batch --diff-budget-chars splits evenly across auto with_diff jobs, preserving explicit overrides
+    captured_cmds: list[list[str]] = []
+
+    def _fake_budget_run(cmd, *, input=None, **kw):
+        captured_cmds.append(list(cmd))
+        name = cmd[cmd.index("--name") + 1] if "--name" in cmd else "x"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f'RUN_ID=run-{name}\n{{"status":"done"}}\n', stderr=""
+        )
+
+    spec_budget = json.dumps(
+        {
+            "jobs": [
+                {"action": "spawn", "name": "auto-a", "cwd": str(repo), "with_diff": True, "prompt": "p1"},
+                {"action": "spawn", "name": "auto-b", "cwd": str(repo), "with_diff": True, "prompt": "p2"},
+                {
+                    "action": "spawn",
+                    "name": "explicit-c",
+                    "cwd": str(repo),
+                    "with_diff": True,
+                    "diff_max_chars": 9000,
+                    "prompt": "p3",
+                },
+            ]
+        }
+    )
+    with mock.patch.object(ca.subprocess, "run", side_effect=_fake_budget_run):
+        rc_b, out_b = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "batch", "--spec", "-", "--diff-budget-chars", "5000"],
+            stdin_text=spec_budget,
+        )
+    assert rc_b == 0, out_b
+    jb = json.loads(out_b)
+    assert jb["diff_budget_chars"] == 5000 and jb["per_job_diff_max_chars"] == 2500, jb
+    by_name = {c[c.index("--name") + 1]: c for c in captured_cmds}
+    assert by_name["auto-a"][by_name["auto-a"].index("--diff-max-chars") + 1] == "2500", by_name["auto-a"]
+    assert by_name["auto-b"][by_name["auto-b"].index("--diff-max-chars") + 1] == "2500", by_name["auto-b"]
+    assert by_name["explicit-c"][by_name["explicit-c"].index("--diff-max-chars") + 1] == "9000", by_name["explicit-c"]
+
+    # 5) batch --timeout handles subprocess.TimeoutExpired cleanly (exit 124 per timed-out job)
+    def _fake_timeout_run(cmd, *, input=None, **kw):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw.get("timeout", 1), output="RUN_ID=run-slow\n")
+
+    spec_to = json.dumps(
+        {"jobs": [{"action": "spawn", "name": "slow-job", "cwd": str(repo), "prompt": "slow"}]}
+    )
+    with mock.patch.object(ca.subprocess, "run", side_effect=_fake_timeout_run):
+        rc_to, out_to = run_cli(
+            ca,
+            ["--state-dir", str(state_dir), "batch", "--spec", "-", "--timeout", "1"],
+            stdin_text=spec_to,
+        )
+    jto = json.loads(out_to)
+    assert rc_to == 1 and jto["failed"] == 1, jto
+    assert jto["results"][0]["exit_code"] == 124 and jto["results"][0]["run_id"] == "run-slow", jto
+
+    # 6) gc archives old terminal runs/logs while strictly preserving active, non-terminal, and recent runs
+    gc_state = root / "gc_state"
+    runs_dir = gc_state / "runs"
+    logs_dir = gc_state / "logs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    old_iso = "2026-01-01T00:00:00+00:00"
+    recent_iso = ca.now_iso()
+    (gc_state / "registry.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": {
+                    "archived-agent": {
+                        "name": "archived-agent",
+                        "archived": True,
+                        "archived_at": old_iso,
+                    },
+                    "active-agent": {"name": "active-agent", "archived": False},
+                    "stuck-agent": {"name": "stuck-agent", "archived": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    fixtures = [
+        ("run-old-archived", "archived-agent", "completed", old_iso),
+        ("run-old-review", "_reviews", "completed", old_iso),
+        ("run-recent-archived", "archived-agent", "completed", recent_iso),
+        ("run-old-active", "active-agent", "completed", old_iso),
+        ("run-old-stuck", "stuck-agent", "close_needs_recovery", old_iso),
+    ]
+    for rid, ag, st, ts in fixtures:
+        (runs_dir / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "run_id": rid,
+                    "agent_name": ag,
+                    "kind": "review" if ag == "_reviews" else "spawn",
+                    "state": st,
+                    "started_at": ts,
+                    "finished_at": ts,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (logs_dir / f"{rid}.events.jsonl").write_text("{}\n", encoding="utf-8")
+
+    rc_dry, out_dry = run_cli(
+        ca,
+        ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs", "--dry-run"],
+    )
+    jdry = json.loads(out_dry)
+    assert rc_dry == 0 and jdry["dry_run"] is True, jdry
+    assert sorted(jdry["archived_runs"]) == ["run-old-archived", "run-old-review"], jdry
+    assert jdry["archived_log_count"] == 2, jdry
+    assert (runs_dir / "run-old-archived.json").is_file()  # dry-run moves nothing
+
+    rc_gc, out_gc = run_cli(
+        ca,
+        ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs"],
+    )
+    jgc = json.loads(out_gc)
+    assert rc_gc == 0 and jgc["archived_run_count"] == 2 and jgc["archived_log_count"] == 2, jgc
+    assert jgc["skipped_active_session"] == 1, jgc
+    assert jgc["skipped_non_terminal"] == 1, jgc
+    assert jgc["skipped_recent"] == 1, jgc
+    assert not (runs_dir / "run-old-archived.json").exists()
+    assert (runs_dir / "archive" / "run-old-archived.json").is_file()
+    assert (logs_dir / "archive" / "run-old-archived.events.jsonl").is_file()
+    assert (runs_dir / "run-old-active.json").is_file()
+    assert (runs_dir / "run-old-stuck.json").is_file()
+    assert (runs_dir / "run-recent-archived.json").is_file()
+
+    print("[PASS] T7: Cross-platform state_lock, PowerShell fallback, POSIX pgid cleanup, batch --diff-budget-chars/--timeout, and gc archival")
+
+
 def main() -> int:
     ca = load_ca()
     with tempfile.TemporaryDirectory(prefix="codex_subagent_tests_") as td:
@@ -1555,6 +1777,7 @@ def main() -> int:
         test_compact_gate_transition(ca)
         test_compact_gate_isolation_and_diagnostics(ca, tmp)
         test_adopt_external_thread(ca, tmp)
+        test_hardening_batch_budget_and_gc(ca, tmp)
     print("\nALL TESTS PASSED.")
     return 0
 

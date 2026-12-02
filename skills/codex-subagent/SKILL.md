@@ -111,6 +111,7 @@ $spec | python $py batch --spec - --max-parallel 4
 - Supported job actions: `spawn` (default), `send`, `fork`, `review`.
 - Duplicate target agent aliases in the same batch are rejected upfront (exit `2`).
 - Returns one unified JSON summary (`total_jobs`, `succeeded`, `failed`, `elapsed_seconds`, `results` in original order); exits `0` when all jobs succeed and `1` if any job fails (still emitting full structured results for every job).
+- Optional guardrails: `--diff-budget-chars <N>` splits a total inline diff budget evenly across `with_diff` jobs without explicit `diff_max_chars` (preventing parallel diffs from bloating main context); `--timeout <seconds>` enforces a batch-level wall-clock cap.
 
 ### Continue an existing session after its previous turn ends (`send`)
 `send` is strictly **turn-based** (appends a follow-up instruction after the previous turn finishes; concurrent `send` to the same session fails fast with exit code `3`). You may upgrade `--model` or `--effort` mid-session:
@@ -166,6 +167,8 @@ python $py close <alias> --archive-codex                    # Safe default: arch
 python $py close <alias> --archive-codex --remove-worktree  # Safe cleanup: refuses if worktree is dirty or shared with active peer
 python $py update --check           # Check Git remote for plugin updates without modifying files
 python $py update                   # Safe manual fast-forward sync (`git pull --ff-only`) if working tree is clean
+python $py gc --dry-run             # Preview old terminal runs eligible for archival out of active runs/
+python $py gc --older-than-days 14 --include-logs  # Safely archive old terminal runs & logs (preserves active/non-terminal runs)
 ```
 
 ---
