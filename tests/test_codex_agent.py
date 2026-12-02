@@ -2019,6 +2019,142 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     assert dst.read_text() == "current" and old_layout.read_text() == "historical"
     assert old_journal.is_file() and not leftover.exists()
 
+
+    # 9) [P2] batch --timeout preserves RUN_ID from TimeoutExpired.output even if post-terminate communicate() is empty
+    part_state = root / "batch_partial_out_state"
+    (part_state / "runs").mkdir(parents=True, exist_ok=True)
+    (part_state / "runs" / "run-partial-123.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-partial-123",
+                "agent_name": "partial-worker",
+                "controller_pid": 424242,
+                "child_pid": 424243,
+                "child_cleanup_verified": True,
+                "state": "failed",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakePartialTimeoutProc:
+        pid = 424242
+        returncode = -15
+
+        def __init__(self, replies) -> None:
+            self._replies = iter(replies)
+
+        def communicate(self, input=None, timeout=None):
+            reply = next(self._replies)
+            if isinstance(reply, subprocess.TimeoutExpired):
+                raise reply
+            return reply
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def poll(self):
+            return self.returncode
+
+    spec_partial = json.dumps(
+        {"jobs": [{"action": "spawn", "name": "partial-worker", "cwd": str(repo), "prompt": "p"}]}
+    )
+    prefix = "RUN_ID=run-partial-123\n"
+    full = prefix + '{"ok": true}\n'
+    first_timeout = subprocess.TimeoutExpired(["codex_agent.py"], 1, output=prefix.encode(), stderr=b"initial stderr\n")
+    second_timeout = subprocess.TimeoutExpired(["codex_agent.py"], 6, output=prefix.encode())
+    final_timeout = subprocess.TimeoutExpired(["codex_agent.py"], 3, output=full.encode())
+    for replies, expected_result, expected_stderr in (
+        ([first_timeout, ("", "")], None, "initial stderr"),
+        ([first_timeout, (full, "initial stderr\nfinal stderr\n")], {"ok": True}, "initial stderr\nfinal stderr"),
+        ([first_timeout, second_timeout, final_timeout], {"ok": True}, "initial stderr"),
+    ):
+        with mock.patch.object(ca.subprocess, "Popen", return_value=_FakePartialTimeoutProc(replies)):
+            rc_po, out_po = run_cli(
+                ca,
+                ["--state-dir", str(part_state), "batch", "--spec", "-", "--timeout", "1"],
+                stdin_text=spec_partial,
+            )
+        jpo = json.loads(out_po)
+        assert rc_po == 1 and jpo["failed"] == 1, jpo
+        res_po = jpo["results"][0]
+        assert res_po["exit_code"] == 124 and res_po["run_id"] == "run-partial-123", res_po
+        assert res_po["cleanup_verified"] is True and res_po["result"] == expected_result, res_po
+        assert res_po["stderr"] == expected_stderr, res_po
+
+    # 10) [P2] gc --include-logs succeeds when state_dir is reached through a symlinked ancestor
+    #     (e.g. macOS /var -> /private/var), while still skipping symlinks placed inside logs/
+    if os.name != "nt":
+        real_parent = root / "real_gc_parent"
+        link_parent = root / "link_gc_parent"
+        sym_state_real = real_parent / "state"
+        (sym_state_real / "runs").mkdir(parents=True, exist_ok=True)
+        (sym_state_real / "logs" / "sym-agent").mkdir(parents=True, exist_ok=True)
+        os.symlink(real_parent, link_parent)
+        sym_state = link_parent / "state"
+
+        (sym_state / "registry.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "sessions": {"sym-agent": {"name": "sym-agent", "archived": True, "archived_at": old_iso}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        sym_ev = sym_state / "logs" / "sym-agent" / "turn-001.events.jsonl"
+        sym_ev.write_text("{}\n", encoding="utf-8")
+        outside_file = root / "outside_secret.txt"
+        outside_file.write_text("keep", encoding="utf-8")
+        internal_link = sym_state / "logs" / "sym-agent" / "turn-001.stderr.log"
+        os.symlink(outside_file, internal_link)
+        inside_target = sym_ev.parent / "keep.txt"
+        inside_target.write_text("keep", encoding="utf-8")
+        inside_link = sym_ev.parent / "turn-001.report.json"
+        os.symlink(inside_target, inside_link)
+
+        (sym_state / "runs" / "run-sym-1.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-sym-1",
+                    "agent_name": "sym-agent",
+                    "kind": "spawn",
+                    "state": "completed",
+                    "started_at": old_iso,
+                    "finished_at": old_iso,
+                    "paths": {"events": str(sym_ev), "stderr": str(internal_link), "report": str(inside_link)},
+                }
+            ),
+            encoding="utf-8",
+        )
+        for state_spelling in (sym_state, sym_state_real):
+            rc_preview, preview = run_cli(
+                ca, ["--state-dir", str(state_spelling), "gc", "--include-logs", "--dry-run"],
+            )
+            assert rc_preview == 0 and json.loads(preview)["archived_logs"] == ["sym-agent/turn-001.events.jsonl"]
+        rc_sym, out_sym = run_cli(
+            ca,
+            ["--state-dir", str(sym_state_real), "gc", "--older-than-days", "14", "--include-logs"],
+        )
+        jsym = json.loads(out_sym)
+        assert rc_sym == 0 and jsym["archived_runs"] == ["run-sym-1"], jsym
+        assert jsym["archived_logs"] == ["sym-agent/turn-001.events.jsonl"], jsym
+        assert (sym_state / "runs" / "archive" / "run-sym-1.json").is_file()
+        assert (sym_state / "logs" / "_archive" / "sym-agent" / "turn-001.events.jsonl").is_file()
+        assert outside_file.is_file() and internal_link.is_symlink()
+        assert inside_target.is_file() and inside_link.is_symlink()
+
+        for linked_name in ("runs", "logs"):
+            state = root / f"gc-linked-{linked_name}"
+            state.mkdir()
+            (state / linked_name).symlink_to(sym_state_real / linked_name, target_is_directory=True)
+            for extra in (["--dry-run"], []):
+                rc, output = run_cli(ca, ["--state-dir", str(state), "gc", "--include-logs", *extra])
+                assert rc == 1 and json.loads(output)["error"] == "linked_gc_directory", output
+
     print("[PASS] T7: Cross-platform state_lock, PowerShell fallback, POSIX pgid+SIGTERM-ignoring cleanup, real batch --timeout, and read-only/retryable gc archival")
 
 

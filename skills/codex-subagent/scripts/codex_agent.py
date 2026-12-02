@@ -8081,16 +8081,27 @@ def _run_batch_job(
         # 1) Ask child controller to cancel gracefully so it tears down its managed Codex process.
         with contextlib.suppress(OSError):
             proc.terminate()
-        partial_output = timeout_exc.output or ""
-        stdout_text = partial_output.decode("utf-8", "replace") if isinstance(partial_output, bytes) else partial_output
-        stderr_text = ""
+        # communicate() retries return cumulative output. Keep the newest nonempty
+        # snapshot of each stream, including partial bytes from a timeout.
+        stdout_snapshot = timeout_exc.output
+        stderr_snapshot = timeout_exc.stderr
         try:
-            stdout_text, stderr_text = proc.communicate(timeout=6.0)
-        except subprocess.TimeoutExpired:
+            tail_out, tail_err = proc.communicate(timeout=6.0)
+        except subprocess.TimeoutExpired as kill_exc:
+            stdout_snapshot = kill_exc.output or stdout_snapshot
+            stderr_snapshot = kill_exc.stderr or stderr_snapshot
             with contextlib.suppress(OSError):
                 proc.kill()
-            with contextlib.suppress(Exception):
-                stdout_text, stderr_text = proc.communicate(timeout=3.0)
+            try:
+                tail_out, tail_err = proc.communicate(timeout=3.0)
+            except subprocess.TimeoutExpired as final_exc:
+                tail_out, tail_err = final_exc.output, final_exc.stderr
+            except OSError:
+                tail_out, tail_err = None, None
+        stdout_snapshot = tail_out or stdout_snapshot or ""
+        stderr_snapshot = tail_err or stderr_snapshot or ""
+        stdout_text = stdout_snapshot.decode("utf-8", "replace") if isinstance(stdout_snapshot, bytes) else stdout_snapshot
+        stderr_text = stderr_snapshot.decode("utf-8", "replace") if isinstance(stderr_snapshot, bytes) else stderr_snapshot
 
         elapsed = round(time.monotonic() - t0, 3)
         run_id, parsed = _parse_child_cli_output(stdout_text or "")
@@ -8969,6 +8980,28 @@ def _resolve_state_dir_readonly(override: str | None = None) -> Path:
     return Path(raw) if raw else DEFAULT_STATE_DIR
 
 
+def _is_unlinked_within_root(path: Path, root: Path) -> bool:
+    """Verify `path` lies inside `root` with no symlinks along components below `root`.
+
+    Tolerates symlinks in ancestor directories above `root` (e.g. macOS `/var -> /private/var`
+    or a symlinked `CODEX_SUBAGENT_HOME`), while still rejecting symlinks inside `root`.
+    """
+    try:
+        root_resolved = root.resolve()
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            rel = path.relative_to(root_resolved)
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False
+        return path.resolve() == root_resolved / rel
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _collect_gc_log_files(logs_dir: Path, run: dict[str, Any], run_id: str) -> list[tuple[Path, Path]]:
     """Collect (src_path, rel_path_under_logs_dir) for all log files owned by `run`.
 
@@ -8993,10 +9026,18 @@ def _collect_gc_log_files(logs_dir: Path, run: dict[str, Any], run_id: str) -> l
                 if agent != "_reviews" and validate_agent_name(agent):
                     continue
                 expected_tail = Path("logs") / owner / path.name
-                if not path.is_absolute() and path.parts[-len(expected_tail.parts):] == expected_tail.parts:
-                    path = logs_root / owner / path.name
-                if path.is_absolute() and path.parent == logs_root / owner:
-                    candidates.append(path)
+                if path.parts[-len(expected_tail.parts):] != expected_tail.parts:
+                    continue
+                if path.is_absolute():
+                    recorded_logs = path.parents[len(owner.parts)]
+                    try:
+                        if recorded_logs.resolve(strict=True) != logs_root:
+                            continue
+                    except (OSError, RuntimeError):
+                        continue
+                # Only normalize the prefix. Keep the owner and filename lexical so
+                # the common collection guard can still detect links inside logs/.
+                candidates.append(logs_root / owner / path.name)
 
     review_dir = logs_dir / "_reviews" / run_id
     if review_dir.is_dir():
@@ -9018,7 +9059,7 @@ def _collect_gc_log_files(logs_dir: Path, run: dict[str, Any], run_id: str) -> l
             rel = resolved.relative_to(logs_root)
         except (OSError, ValueError):
             continue
-        if resolved != cand.absolute() or rel.parts[0] == "_archive":
+        if not _is_unlinked_within_root(cand, logs_dir) or rel.parts[0] == "_archive":
             continue
         key = canonical_path_key(resolved)
         if key in seen:
@@ -9041,7 +9082,7 @@ def _prune_empty_log_parents(start_dir: Path, stop_root: Path) -> None:
 
 def _gc_move(src: Path, dst: Path, root: Path) -> None:
     """Never replace existing archive contents; finish an interrupted link/unlink on retry."""
-    if dst.resolve() != root.resolve() / dst.relative_to(root) or src.resolve() != src.absolute():
+    if not _is_unlinked_within_root(src, root) or not _is_unlinked_within_root(dst, root):
         raise OSError("unexpected linked archive path")
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -9083,9 +9124,15 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     dry_run = bool(args.dry_run)
     include_logs = bool(args.include_logs)
-    state_dir = _resolve_state_dir_readonly(args.state_dir) if dry_run else get_state_dir(args.state_dir)
+    state_dir = _resolve_state_dir_readonly(args.state_dir)
     runs_dir = state_dir / "runs"
     logs_dir = state_dir / "logs"
+    for directory in ((runs_dir, logs_dir) if include_logs else (runs_dir,)):
+        if not _is_unlinked_within_root(directory, state_dir):
+            print(json.dumps({"error": "linked_gc_directory", "path": str(directory)}, ensure_ascii=False))
+            return 1
+    if not dry_run:
+        get_state_dir(args.state_dir)
     runs_archive_dir = runs_dir / "archive"
     logs_archive_dir = logs_dir / "_archive"
     now_epoch = time.time()
@@ -9123,7 +9170,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 active_agents.add(ag)
 
         candidates = list(all_run_items)
-        if include_logs and runs_archive_dir.is_dir() and runs_archive_dir.resolve() == runs_archive_dir.absolute():
+        if include_logs and runs_archive_dir.is_dir() and _is_unlinked_within_root(runs_archive_dir, runs_dir):
             for archived in sorted(runs_archive_dir.glob("*.json")):
                 if (runs_dir / archived.name).exists():
                     continue
