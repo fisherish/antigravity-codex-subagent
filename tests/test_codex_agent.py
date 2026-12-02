@@ -1592,17 +1592,19 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     assert resolved == fake_codex, resolved
     assert len(seen_ps_cmds) == 1 and seen_ps_cmds[0][0].endswith("powershell.exe"), seen_ps_cmds
 
-    # 3) POSIX terminate_process_tree kills entire process group (leader + child)
+    # 3) [P1] POSIX terminate_process_tree kills a SIGTERM-ignoring descendant even if leader exits on SIGTERM
     if os.name != "nt":
-        child_pid_file = root / "grandchild.pid"
+        child_pid_file = root / "sigterm_ignoring_grandchild.pid"
         leader = subprocess.Popen(
             [
                 sys.executable,
                 "-c",
                 (
-                    "import pathlib, subprocess, sys, time; "
-                    f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                    "import pathlib, signal, subprocess, sys, time; "
+                    "c = subprocess.Popen([sys.executable, '-c', "
+                    "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
                     f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+                    "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0)); "
                     "time.sleep(60)"
                 ),
             ],
@@ -1614,21 +1616,76 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
                 time.sleep(0.05)
             assert child_pid_file.is_file(), "grandchild pid file was not created"
             grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-            assert ca.terminate_process_tree(leader.pid, None) is True
+            # Allow grandchild to register SIG_IGN before terminating the group
+            time.sleep(0.15)
+            assert ca.terminate_process_tree(leader.pid, None, owned_group=True) is True
             leader.wait(timeout=5)
-            # Reap/verify grandchild is also gone (killed via os.killpg)
-            gc_dead = False
-            gc_deadline = time.monotonic() + 3.0
-            while time.monotonic() < gc_deadline:
-                if ca.is_process_confirmed_dead(grandchild_pid):
-                    gc_dead = True
-                    break
-                time.sleep(0.05)
-            assert gc_dead, f"grandchild pid {grandchild_pid} survived terminate_process_tree"
+            assert ca.is_process_confirmed_dead(grandchild_pid), (
+                f"SIGTERM-ignoring grandchild pid {grandchild_pid} survived terminate_process_tree"
+            )
+            assert ca._is_posix_process_group_dead(leader.pid)
         finally:
             with contextlib.suppress(Exception):
                 leader.kill()
                 leader.wait(timeout=2)
+
+        # A dead controller drops the release pipe; the unregistered executable must never run.
+        gated_marker = root / "unregistered_turn_started"
+        gated, gate_fd = ca._start_gated_posix_turn(
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(gated_marker)!r}).touch()"], {},
+        )
+        os.close(gate_fd)
+        assert gated.wait(timeout=5) == 125 and not gated_marker.exists()
+
+        # Reconcile still sees a live group after its leader has been reaped.
+        survivor_token = "test-reconcile-group"
+        departed = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])"],
+            start_new_session=True, env={**os.environ, "CODEX_SUBAGENT_GROUP_TOKEN": survivor_token},
+        )
+        departed.wait(timeout=5)
+        try:
+            group_state = root / "retained_group"
+            group_run_path = group_state / "runs" / "group-test.json"
+            group_run = {
+                "run_id": "group-test", "state": "termination_failed", "kind": "spawn",
+                "agent_name": "group-test", "child_pid": departed.pid, "child_group_token": survivor_token,
+            }
+            ca.atomic_write_json(group_run_path, group_run)
+            ca.reconcile_state_locked(group_state)
+            assert ca.read_json_safe(group_run_path)["state"] == "termination_failed"
+            assert ca._inspect_run_children({"child_pid": departed.pid})[0] == "dead"
+            assert not ca.terminate_process_tree(departed.pid, group_token="different-run")
+            assert not ca._is_posix_process_group_dead(departed.pid)
+        finally:
+            # This process group is owned by the test, even on hosts without Linux /proc.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(departed.pid, ca.signal.SIGKILL)
+
+    # A controller that exits on terminate() gives no proof of worker cleanup.
+    interrupted = mock.Mock(pid=1234)
+    interrupted.poll.return_value = 1
+    for journal in (None, {"controller_pid": 1234, "child_pid": None}):
+        interrupted.communicate.side_effect = [
+            subprocess.TimeoutExpired(["fake"], 1), ("RUN_ID=unverified\n", "")
+        ]
+        with mock.patch.object(ca.subprocess, "Popen", return_value=interrupted), \
+             mock.patch.object(ca, "read_json_safe", return_value=journal):
+            stopped = ca._run_batch_job(
+                0, {}, state_dir_override=str(state_dir), prepared=(["fake"], None, "demo"),
+                deadline_monotonic=time.monotonic() + 1,
+            )
+        assert stopped["exit_code"] == 124 and stopped["cleanup_verified"] is False
+
+    # A permission failure while classifying possible members must preserve the group lock.
+    hidden_stat = mock.MagicMock()
+    hidden_stat.read_bytes.side_effect = PermissionError()
+    hidden = mock.MagicMock(name="proc_entry")
+    hidden.name = "42"
+    hidden.__truediv__.return_value = hidden_stat
+    with mock.patch.object(ca.os, "killpg", create=True), mock.patch.object(ca, "Path") as proc_root:
+        proc_root.return_value.iterdir.return_value = [hidden]
+        assert ca._posix_group_state(42) == ("unknown", False)
 
     # 4) batch --diff-budget-chars splits evenly across auto with_diff jobs, preserving explicit overrides
     captured_cmds: list[list[str]] = []
@@ -1670,32 +1727,150 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     assert by_name["auto-b"][by_name["auto-b"].index("--diff-max-chars") + 1] == "2500", by_name["auto-b"]
     assert by_name["explicit-c"][by_name["explicit-c"].index("--diff-max-chars") + 1] == "9000", by_name["explicit-c"]
 
-    # 5) batch --timeout handles subprocess.TimeoutExpired cleanly (exit 124 per timed-out job)
-    def _fake_timeout_run(cmd, *, input=None, **kw):
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw.get("timeout", 1), output="RUN_ID=run-slow\n")
-
-    spec_to = json.dumps(
-        {"jobs": [{"action": "spawn", "name": "slow-job", "cwd": str(repo), "prompt": "slow"}]}
-    )
-    with mock.patch.object(ca.subprocess, "run", side_effect=_fake_timeout_run):
-        rc_to, out_to = run_cli(
-            ca,
-            ["--state-dir", str(state_dir), "batch", "--spec", "-", "--timeout", "1"],
-            stdin_text=spec_to,
+    # 5) [P1] Real subprocess batch --timeout stops managed Codex process tree before returning 124
+    if os.name != "nt":
+        real_to_state = root / "real_batch_timeout_state"
+        real_to_repo = root / "real_batch_timeout_repo"
+        init_git_repo(real_to_repo)
+        late_marker = real_to_repo / "late_write.txt"
+        worker_pid_file = root / "batch_worker_grandchild.pid"
+        grandchild_code = (
+            "import pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"time.sleep(6); pathlib.Path({str(late_marker)!r}).write_text('LEAKED', encoding='utf-8')"
         )
-    jto = json.loads(out_to)
-    assert rc_to == 1 and jto["failed"] == 1, jto
-    assert jto["results"][0]["exit_code"] == 124 and jto["results"][0]["run_id"] == "run-slow", jto
+        spec_real_to = json.dumps(
+            {
+                "jobs": [
+                    {
+                        "action": "spawn",
+                        "name": "real-slow-worker",
+                        "cwd": str(real_to_repo),
+                        "prompt": "hang until batch timeout",
+                    }
+                ]
+            }
+        )
+        # Place executable fake codex script under tests/ so it still runs on systems with noexec /tmp.
+        with tempfile.TemporaryDirectory(
+            prefix=".codex_exec_test_", dir=str(pathlib.Path(__file__).resolve().parent)
+        ) as exec_td:
+            fake_codex_bin = pathlib.Path(exec_td) / "fake_slow_codex.py"
+            fake_codex_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, subprocess, sys, time\n"
+                f"c = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+                f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(c.pid), encoding='utf-8')\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            fake_codex_bin.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CODEX_BIN": str(fake_codex_bin)}, clear=False):
+                rc_to, out_to = run_cli(
+                    ca,
+                    ["--state-dir", str(real_to_state), "batch", "--spec", "-", "--timeout", "3"],
+                    stdin_text=spec_real_to,
+                )
+        jto = json.loads(out_to)
+        assert rc_to == 1 and jto["failed"] == 1, jto
+        job_res = jto["results"][0]
+        assert job_res["exit_code"] == 124, job_res
+        assert job_res["cleanup_verified"] is True, job_res
+        assert job_res.get("run_id"), job_res
+        assert worker_pid_file.is_file(), "managed worker never started before the timeout"
+        gc_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
+        assert ca.is_process_confirmed_dead(gc_pid), f"managed descendant {gc_pid} survived batch --timeout"
+        assert not late_marker.exists(), "managed Codex child wrote to workspace after batch --timeout returned 124!"
 
-    # 6) gc archives old terminal runs/logs while strictly preserving active, non-terminal, and recent runs
+    # 6) [P2] gc --older-than-days rejects non-finite (nan/inf/-inf) and negative values BEFORE reading state
+    nan_state = root / "gc_nan_state"
+    nan_runs = nan_state / "runs"
+    nan_runs.mkdir(parents=True, exist_ok=True)
+    old_iso = "2026-01-01T00:00:00+00:00"
+    recent_iso = ca.now_iso()
+    for rid, ts in (("run-old-rev", old_iso), ("run-fresh-rev", recent_iso)):
+        (nan_runs / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "run_id": rid,
+                    "agent_name": "_reviews",
+                    "kind": "review",
+                    "state": "completed",
+                    "started_at": ts,
+                    "finished_at": ts,
+                }
+            ),
+            encoding="utf-8",
+        )
+    for bad_days in ("nan", "inf", "-inf", "-1"):
+        rc_bad, out_bad = run_cli(
+            ca,
+            ["--state-dir", str(nan_state), "gc", f"--older-than-days={bad_days}"],
+        )
+        jbad = json.loads(out_bad)
+        assert rc_bad == 2 and jbad["error"] == "invalid_older_than_days", (bad_days, jbad)
+    assert (nan_runs / "run-old-rev.json").is_file()
+    assert (nan_runs / "run-fresh-rev.json").is_file()
+    assert not (nan_state / "registry.json").exists()
+
+    # 7) [P2] gc --dry-run is strictly read-only (does not create registry.json or rewrite dead running runs)
+    ro_state = root / "gc_ro_state"
+    ro_runs = ro_state / "runs"
+    ro_runs.mkdir(parents=True, exist_ok=True)
+    (ro_runs / "run-dead-running.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-dead-running",
+                "agent_name": "orphan-agent",
+                "kind": "spawn",
+                "state": "running",
+                "controller_pid": 999999,
+                "started_at": old_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ro_runs / "run-old-review-ro.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-old-review-ro",
+                "agent_name": "_reviews",
+                "kind": "review",
+                "state": "completed",
+                "started_at": old_iso,
+                "finished_at": old_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _snapshot_tree(base: pathlib.Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(base).as_posix(): p.read_bytes()
+            for p in sorted(base.rglob("*"))
+            if p.is_file()
+        }
+
+    before_ro = _snapshot_tree(ro_state)
+    rc_ro, out_ro = run_cli(
+        ca,
+        ["--state-dir", str(ro_state), "gc", "--older-than-days", "14", "--include-logs", "--dry-run"],
+    )
+    jro = json.loads(out_ro)
+    after_ro = _snapshot_tree(ro_state)
+    assert rc_ro == 0 and jro["dry_run"] is True, jro
+    assert jro["archived_runs"] == ["run-old-review-ro"], jro
+    assert jro["skipped_non_terminal"] == 1, jro
+    assert before_ro == after_ro, f"gc --dry-run mutated state! before={list(before_ro)} after={list(after_ro)}"
+
+    # 8) [P2] gc --include-logs archives real logs/_reviews/<run_id>/* and logs/<alias>/turn-* paths,
+    #    and remains cleanly retryable after partial log-move failure
     gc_state = root / "gc_state"
     runs_dir = gc_state / "runs"
     logs_dir = gc_state / "logs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    old_iso = "2026-01-01T00:00:00+00:00"
-    recent_iso = ca.now_iso()
     (gc_state / "registry.json").write_text(
         json.dumps(
             {
@@ -1713,14 +1888,39 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         ),
         encoding="utf-8",
     )
+    # Real nested log layout matching cmd_spawn (logs/<alias>/turn-001.*) & cmd_review (logs/_reviews/<run_id>/*)
+    ag_log_dir = logs_dir / "archived-agent"
+    ag_log_dir.mkdir(parents=True, exist_ok=True)
+    ag_ev = ag_log_dir / "turn-001.events.jsonl"
+    ag_err = ag_log_dir / "turn-001.stderr.log"
+    ag_ev.write_text("{}\n", encoding="utf-8")
+    ag_err.write_text("err\n", encoding="utf-8")
+
+    rev_log_dir = logs_dir / "_reviews" / "run-old-review"
+    rev_log_dir.mkdir(parents=True, exist_ok=True)
+    rev_ev = rev_log_dir / "events.jsonl"
+    rev_ev.write_text("{}\n", encoding="utf-8")
+
     fixtures = [
-        ("run-old-archived", "archived-agent", "completed", old_iso),
-        ("run-old-review", "_reviews", "completed", old_iso),
-        ("run-recent-archived", "archived-agent", "completed", recent_iso),
-        ("run-old-active", "active-agent", "completed", old_iso),
-        ("run-old-stuck", "stuck-agent", "close_needs_recovery", old_iso),
+        (
+            "run-old-archived",
+            "archived-agent",
+            "completed",
+            old_iso,
+            {"events": str(ag_ev), "stderr": str(ag_err)},
+        ),
+        (
+            "run-old-review",
+            "_reviews",
+            "completed",
+            old_iso,
+            {"events": str(rev_ev)},
+        ),
+        ("run-recent-archived", "archived-agent", "completed", recent_iso, {}),
+        ("run-old-active", "active-agent", "completed", old_iso, {}),
+        ("run-old-stuck", "stuck-agent", "close_needs_recovery", old_iso, {}),
     ]
-    for rid, ag, st, ts in fixtures:
+    for rid, ag, st, ts, paths_map in fixtures:
         (runs_dir / f"{rid}.json").write_text(
             json.dumps(
                 {
@@ -1730,39 +1930,96 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
                     "state": st,
                     "started_at": ts,
                     "finished_at": ts,
+                    "paths": paths_map,
                 }
             ),
             encoding="utf-8",
         )
-        (logs_dir / f"{rid}.events.jsonl").write_text("{}\n", encoding="utf-8")
 
-    rc_dry, out_dry = run_cli(
-        ca,
-        ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs", "--dry-run"],
-    )
-    jdry = json.loads(out_dry)
-    assert rc_dry == 0 and jdry["dry_run"] is True, jdry
-    assert sorted(jdry["archived_runs"]) == ["run-old-archived", "run-old-review"], jdry
-    assert jdry["archived_log_count"] == 2, jdry
-    assert (runs_dir / "run-old-archived.json").is_file()  # dry-run moves nothing
+    # Simulate partial failure while moving turn-001.stderr.log; run journal must stay for retry!
+    orig_move = ca._gc_move
+    fail_once = {"triggered": False}
 
-    rc_gc, out_gc = run_cli(
+    def _flaky_move(src_p, dst_p, root_p):
+        if not fail_once["triggered"] and str(src_p).endswith("turn-001.stderr.log"):
+            fail_once["triggered"] = True
+            raise OSError("simulated locked log file")
+        return orig_move(src_p, dst_p, root_p)
+
+    with mock.patch.object(ca, "_gc_move", side_effect=_flaky_move):
+        rc_part, out_part = run_cli(
+            ca,
+            ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs"],
+        )
+    jpart = json.loads(out_part)
+    assert rc_part == 1, jpart
+    assert len(jpart["failed_runs"]) == 1 and jpart["failed_runs"][0]["run_id"] == "run-old-archived", jpart
+    assert (runs_dir / "run-old-archived.json").is_file(), "run journal must remain intact for retry"
+    assert (logs_dir / "_archive" / "archived-agent" / "turn-001.events.jsonl").is_file()
+    assert ag_err.is_file()
+    assert (runs_dir / "archive" / "run-old-review.json").is_file()
+    assert (logs_dir / "_archive" / "_reviews" / "run-old-review" / "events.jsonl").is_file()
+
+    # Retry succeeds and finishes archiving the remaining log + run journal
+    rc_retry, out_retry = run_cli(
         ca,
         ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs"],
     )
-    jgc = json.loads(out_gc)
-    assert rc_gc == 0 and jgc["archived_run_count"] == 2 and jgc["archived_log_count"] == 2, jgc
-    assert jgc["skipped_active_session"] == 1, jgc
-    assert jgc["skipped_non_terminal"] == 1, jgc
-    assert jgc["skipped_recent"] == 1, jgc
+    jretry = json.loads(out_retry)
+    assert rc_retry == 0 and jretry["archived_runs"] == ["run-old-archived"], jretry
+    assert jretry["archived_log_count"] == 1, jretry
+    assert jretry["skipped_active_session"] == 1, jretry
+    assert jretry["skipped_non_terminal"] == 1, jretry
+    assert jretry["skipped_recent"] == 1, jretry
     assert not (runs_dir / "run-old-archived.json").exists()
     assert (runs_dir / "archive" / "run-old-archived.json").is_file()
-    assert (logs_dir / "archive" / "run-old-archived.events.jsonl").is_file()
+    assert (logs_dir / "_archive" / "archived-agent" / "turn-001.stderr.log").is_file()
     assert (runs_dir / "run-old-active.json").is_file()
     assert (runs_dir / "run-old-stuck.json").is_file()
     assert (runs_dir / "run-recent-archived.json").is_file()
 
-    print("[PASS] T7: Cross-platform state_lock, PowerShell fallback, POSIX pgid cleanup, batch --diff-budget-chars/--timeout, and gc archival")
+    # An already archived journal must still locate logs written from a different cwd.
+    # The previous archive layout can coexist with a real agent named "archive".
+    real_alias = logs_dir / "archive"
+    real_alias.mkdir(exist_ok=True)
+    old_layout = real_alias / "previous-agent" / "turn-001.events.jsonl"
+    old_layout.parent.mkdir()
+    old_layout.write_text("historical", encoding="utf-8")
+    leftover = real_alias / "turn-003.events.jsonl"
+    leftover.write_text("current", encoding="utf-8")
+    live_journal = runs_dir / "run-backfill.json"
+    old_journal = runs_dir / "archive" / live_journal.name
+    live_journal.write_text(json.dumps({
+        "run_id": "run-backfill", "agent_name": "archive", "kind": "spawn", "state": "completed",
+        "finished_at": old_iso, "paths": {"events": ".old-state/logs/archive/turn-003.events.jsonl"},
+    }), encoding="utf-8")
+    (runs_dir / "run-close-archive.json").write_text(json.dumps({
+        "run_id": "run-close-archive", "agent_name": "archive", "kind": "close", "state": "completed",
+        "finished_at": old_iso,
+    }), encoding="utf-8")
+    old_journal.write_text('{"run_id":"prior-record"}', encoding="utf-8")
+    rc_conflict, result = run_cli(ca, ["--state-dir", str(gc_state), "gc", "--include-logs"])
+    assert rc_conflict == 1 and "archive_journal_conflict" in result
+    assert leftover.is_file() and live_journal.is_file()
+    assert json.loads(old_journal.read_text())["run_id"] == "prior-record"
+    old_journal.unlink()
+    rc_journal_only, result = run_cli(ca, ["--state-dir", str(gc_state), "gc"])
+    assert rc_journal_only == 0 and "run-backfill" in json.loads(result)["archived_runs"]
+    assert old_journal.is_file() and leftover.is_file()
+    dst = logs_dir / "_archive" / "archive" / leftover.name
+    dst.parent.mkdir()
+    dst.write_text("existing", encoding="utf-8")
+    gc_args = ["--state-dir", str(gc_state), "gc", "--include-logs"]
+    rc_collision, result = run_cli(ca, gc_args)
+    assert rc_collision == 1 and json.loads(result)["failed_runs"][0]["run_id"] == "run-backfill"
+    assert dst.read_text() == "existing" and leftover.read_text() == "current"
+    dst.unlink()
+    rc_backfill, result = run_cli(ca, gc_args)
+    assert rc_backfill == 0 and json.loads(result)["archived_runs"] == []
+    assert dst.read_text() == "current" and old_layout.read_text() == "historical"
+    assert old_journal.is_file() and not leftover.exists()
+
+    print("[PASS] T7: Cross-platform state_lock, PowerShell fallback, POSIX pgid+SIGTERM-ignoring cleanup, real batch --timeout, and read-only/retryable gc archival")
 
 
 def main() -> int:

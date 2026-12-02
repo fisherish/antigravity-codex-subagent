@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 try:
     import tomllib
@@ -412,7 +414,65 @@ def is_process_confirmed_dead(pid: int | None, expected_ctime: int | None = None
     return status == "dead"
 
 
-def terminate_process_tree(pid: int | None, expected_ctime: int | None = None) -> bool:
+def _posix_group_state(pgid: int, token: str | None = None) -> tuple[str, bool]:
+    """Return liveness and whether a live group member carries this launch's token."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return "dead", False
+    except OSError:
+        return "unknown", False
+    proc_root = Path("/proc")
+    marker = f"CODEX_SUBAGENT_GROUP_TOKEN={token}".encode() if token else None
+    uncertain = False
+    saw_zombie = False
+    saw_live = False
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_bytes()
+                parts = stat[stat.rindex(b")") + 1:].split()
+                if int(parts[2]) != pgid:
+                    continue
+                if parts[0] in (b"Z", b"X"):
+                    saw_zombie = True
+                    continue
+                saw_live = True
+                if marker is None:
+                    return "alive", False
+                if marker in (entry / "environ").read_bytes().split(b"\0"):
+                    return "alive", True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, ValueError, IndexError):
+                uncertain = True
+    except OSError:
+        return "unknown", False
+    if saw_live:
+        return "alive", False
+    if saw_zombie and not uncertain:
+        return "dead", False
+    # The group might have disappeared during the scan. An unreadable /proc entry
+    # or a still-existing group with no visible member is not evidence of exit.
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return "dead", False
+    except OSError:
+        pass
+    return "unknown", False
+
+
+def _is_posix_process_group_dead(pgid: int) -> bool:
+    return _posix_group_state(pgid)[0] == "dead"
+
+
+def terminate_process_tree(
+    pid: int | None, expected_ctime: int | None = None, *,
+    owned_group: bool = False, group_token: str | None = None,
+) -> bool:
     """
     Terminate a process ONLY when its identity is positively verified as `alive` AND
     (on Windows) matches a non-null `expected_ctime` while holding the SAME open Win32
@@ -474,26 +534,43 @@ def terminate_process_tree(pid: int | None, expected_ctime: int | None = None) -
         finally:
             _KERNEL32.CloseHandle(handle)
 
-    status, _, _ = inspect_process_state(pid, expected_ctime)
-    if status == "dead":
-        return True
-    if status != "alive":
-        return False
     target_pid = int(pid)
+    # Only a controller holding its unreaped child may rely on PID ownership.
+    # Recovery from a journal must also prove that a group member belongs to this run.
+    use_pgid = owned_group or group_token is not None
+
+    def _target_confirmed_dead() -> bool:
+        if use_pgid:
+            return _is_posix_process_group_dead(target_pid)
+        return is_process_confirmed_dead(pid, expected_ctime)
+
+    if _target_confirmed_dead():
+        return True
+    status, _, _ = inspect_process_state(pid, expected_ctime)
+    if not use_pgid and (status != "alive" or expected_ctime is None):
+        return False
+
     # Terminate the whole POSIX process group when launched with start_new_session=True,
-    # falling back to single-PID signaling if pid is not a process group leader.
+    # waiting for EVERY member of the group (not just the leader) to exit before skipping SIGKILL.
     for sig, grace_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 4.0)):
-        try:
-            os.killpg(target_pid, sig)
-        except OSError:
+        if use_pgid:
+            if not owned_group and not _posix_group_state(target_pid, group_token)[1]:
+                return _target_confirmed_dead()
+            try:
+                os.killpg(target_pid, sig)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                return False
+        else:
             with contextlib.suppress(OSError):
                 os.kill(target_pid, sig)
         deadline = time.monotonic() + grace_s
         while time.monotonic() < deadline:
-            if is_process_confirmed_dead(pid, expected_ctime):
+            if _target_confirmed_dead():
                 return True
             time.sleep(0.05)
-    return is_process_confirmed_dead(pid, expected_ctime)
+    return _target_confirmed_dead()
 
 
 class WindowsKillOnCloseJob:
@@ -1756,6 +1833,7 @@ def _inspect_run_children(
                 {
                     "pid": scalar_pid,
                     "ctime": scalar_ctime,
+                    "group_token": run.get("child_group_token"),
                     "phase": run.get("phase") or run.get("kind"),
                 }
             )
@@ -1767,6 +1845,10 @@ def _inspect_run_children(
 
     for item in candidates:
         st, _, err = inspect_process_state(item["pid"], item.get("ctime"))
+        if os.name != "nt" and item.get("group_token") and st == "dead":
+            st, _ = _posix_group_state(item["pid"])
+            if st != "dead":
+                err = f"posix_process_group_{st}"
         if st == "dead":
             continue
         item["liveness"] = st
@@ -1800,6 +1882,9 @@ def _sync_run_children_fields(
             changed = True
     if live_children:
         primary = live_children[0]
+        if run.get("child_group_token") != primary.get("group_token"):
+            run["child_group_token"] = primary.get("group_token")
+            changed = True
         if run.get("child_pid") != primary["pid"]:
             run["child_pid"] = primary["pid"]
             changed = True
@@ -1813,6 +1898,9 @@ def _sync_run_children_fields(
             run["child_liveness_error"] = child_err
             changed = True
     else:
+        if run.get("child_group_token") is not None:
+            run["child_group_token"] = None
+            changed = True
         if run.get("child_pid") is not None:
             run["child_pid"] = None
             changed = True
@@ -2473,6 +2561,36 @@ def _finalize_run(
     return run_record
 
 
+class _TurnCancelledBySignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"cancelled_by_signal_{signum}")
+
+
+def _start_gated_posix_turn(cmd, popen_kwargs):
+    """A controller crash before durable registration closes the pipe without releasing work."""
+    read_fd, write_fd = os.pipe()
+    launcher = (
+        "import os, sys\n"
+        "fd = int(sys.argv[1])\n"
+        "release = os.read(fd, 1)\n"
+        "os.close(fd)\n"
+        "if release != b'1': sys.exit(125)\n"
+        "os.execvp(sys.argv[2], sys.argv[2:])"
+    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", launcher, str(read_fd), *cmd],
+            pass_fds=(read_fd,), start_new_session=True, **popen_kwargs,
+        )
+    except BaseException:
+        os.close(write_fd)
+        raise
+    finally:
+        os.close(read_fd)
+    return proc, write_fd
+
+
 def execute_codex_turn(
     *,
     state_dir: Path,
@@ -2497,6 +2615,8 @@ def execute_codex_turn(
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    prev_sigterm = None
+    installed_sigterm = False
 
     inflight_key = f"run:{run_id}"
     if os.environ.get("CODEX_SUBAGENT_IN_BATCH") != "1":
@@ -2526,13 +2646,16 @@ def execute_codex_turn(
                 "env": env,
             }
             launch_suspended = os.name == "nt"
+            launch_gate = None
             if launch_suspended:
                 popen_kwargs["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
                 )
+                proc = subprocess.Popen(cmd, **popen_kwargs)
             else:
-                popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+                group_token = uuid.uuid4().hex
+                env["CODEX_SUBAGENT_GROUP_TOKEN"] = group_token
+                proc, launch_gate = _start_gated_posix_turn(cmd, popen_kwargs)
             resumed_ok = not launch_suspended
             try:
                 job.assign(proc)
@@ -2546,6 +2669,8 @@ def execute_codex_turn(
                 with state_lock(state_dir):
                     run_record["child_pid"] = proc.pid
                     run_record["child_ctime"] = child_ctime
+                    if launch_gate is not None:
+                        run_record["child_group_token"] = group_token
                     run_record["job_object_assigned"] = job.assigned
                     atomic_write_json(run_path, run_record)
                     reconcile_state_locked(state_dir)
@@ -2554,12 +2679,22 @@ def execute_codex_turn(
                     resumed_ok = _resume_suspended_process(proc.pid)
                     if not resumed_ok:
                         raise RuntimeError(f"failed to resume suspended child process pid={proc.pid}")
+                elif launch_gate is not None:
+                    if threading.current_thread() is threading.main_thread():
+                        def _on_sigterm(signum: int, _frame: Any) -> None:
+                            raise _TurnCancelledBySignal(signum)
+                        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+                        installed_sigterm = True
+                    os.write(launch_gate, b"1")
             except BaseException:
                 if launch_suspended and not resumed_ok:
                     with contextlib.suppress(Exception):
                         proc.kill()
                         proc.wait(timeout=3)
                 raise
+            finally:
+                if launch_gate is not None:
+                    os.close(launch_gate)
 
             if stdin_prompt is not None and proc.stdin is not None:
                 try:
@@ -2572,24 +2707,42 @@ def execute_codex_turn(
                 exit_code = proc.wait(timeout=timeout_s if timeout_s and timeout_s > 0 else None)
             except subprocess.TimeoutExpired:
                 if os.environ.get("CODEX_AGENT_TEST_SIMULATE_KILL_FAIL") != "1":
-                    terminate_process_tree(proc.pid, child_ctime)
+                    terminate_process_tree(proc.pid, child_ctime, owned_group=os.name != "nt")
                     with contextlib.suppress(Exception):
                         exit_code = proc.wait(timeout=5)
                 controller_error = f"timeout_after_{timeout_s}s"
+    except _TurnCancelledBySignal as exc:
+        if os.environ.get("CODEX_AGENT_TEST_SIMULATE_KILL_FAIL") != "1":
+            terminate_process_tree(
+                proc.pid, child_ctime, owned_group=proc.returncode is None,
+                group_token=run_record.get("child_group_token"),
+            )
+            with contextlib.suppress(Exception):
+                exit_code = proc.wait(timeout=5)
+        controller_error = f"cancelled_by_signal_{exc.signum}"
     except Exception as exc:
         controller_error = f"controller_exception: {exc}"
     finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         job.close()
 
     # Re-verify actual OS liveness AFTER job close & termination attempt (fail-closed:
     # both "alive" and "unknown" keep the session locked as termination_failed).
     if child_pid is not None:
         child_status, _, child_liveness_err = inspect_process_state(child_pid, child_ctime)
+        if child_status == "dead" and run_record.get("child_group_token"):
+            child_status, _ = _posix_group_state(child_pid)
+            if child_status != "dead":
+                child_liveness_err = f"posix_process_group_{child_status}"
     else:
         child_status, child_liveness_err = ("dead", None)
     child_not_confirmed_dead = child_status != "dead"
     run_record["child_liveness_status"] = child_status
     run_record["child_liveness_error"] = child_liveness_err
+    run_record["child_cleanup_verified"] = (
+        child_pid is not None and not child_not_confirmed_dead and (os.name != "nt" or job.assigned)
+    )
 
     final_record = _finalize_run(
         state_dir=state_dir,
@@ -3188,7 +3341,7 @@ def _check_single_blocking_run_locked(
                         "child_liveness_status": item.get("liveness"),
                         "orphan_child_alive": True,
                     }
-                if not terminate_process_tree(ip, ic):
+                if not terminate_process_tree(ip, ic, group_token=item.get("group_token")):
                     post_status, _, post_err = inspect_process_state(ip, ic)
                     return {
                         "error": "orphan_reclaim_failed",
@@ -5735,6 +5888,8 @@ def cmd_close(args: argparse.Namespace) -> int:
                 )
             else:
                 popen_kwargs["start_new_session"] = True
+                group_token = uuid.uuid4().hex
+                popen_kwargs["env"] = {**os.environ, "CODEX_SUBAGENT_GROUP_TOKEN": group_token}
             proc = subprocess.Popen(cmd, **popen_kwargs)
             resumed_ok = not launch_suspended
             try:
@@ -5745,6 +5900,8 @@ def cmd_close(args: argparse.Namespace) -> int:
                     _, c_ctime = get_process_identity(proc.pid)
 
                 entry = {"pid": c_pid, "ctime": c_ctime, "phase": phase}
+                if not launch_suspended:
+                    entry["group_token"] = group_token
                 existing = list(close_run.get("tracked_children") or [])
                 existing.append(entry)
                 close_run["tracked_children"] = existing
@@ -5772,7 +5929,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 return (proc.returncode, stdout_s, stderr_s)
             except subprocess.TimeoutExpired:
                 if os.environ.get("CODEX_AGENT_TEST_SIMULATE_KILL_FAIL") != "1":
-                    terminate_process_tree(c_pid, c_ctime)
+                    terminate_process_tree(c_pid, c_ctime, owned_group=os.name != "nt")
                     with contextlib.suppress(Exception):
                         proc.communicate(timeout=3)
                 raise
@@ -7850,36 +8007,124 @@ def _run_batch_job(
     env = dict(os.environ)
     env["CODEX_SUBAGENT_IN_BATCH"] = "1"
     env.setdefault("PYTHONUTF8", "1")
-    run_kwargs: dict[str, Any] = {
-        "input": prompt_text,
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "env": env,
-    }
-    if deadline_monotonic is not None:
-        remaining = deadline_monotonic - time.monotonic()
-        if remaining <= 0:
-            return {
-                "index": index,
-                "action": action,
-                "name": label,
-                "exit_code": 124,
-                "ok": False,
-                "run_id": None,
-                "elapsed_seconds": 0.0,
-                "result": None,
-                "error": "batch_timeout_exceeded_before_start",
-            }
-        run_kwargs["timeout"] = remaining
-    try:
-        cp = subprocess.run(cmd, **run_kwargs)
-    except subprocess.TimeoutExpired as exc:
+    if deadline_monotonic is None:
+        cp = subprocess.run(
+            cmd,
+            input=prompt_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
         elapsed = round(time.monotonic() - t0, 3)
-        stdout_text = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
-        run_id, parsed = _parse_child_cli_output(stdout_text)
+        run_id, parsed = _parse_child_cli_output(cp.stdout or "")
+        entry: dict[str, Any] = {
+            "index": index,
+            "action": action,
+            "name": label,
+            "exit_code": int(cp.returncode),
+            "ok": cp.returncode == 0,
+            "run_id": run_id,
+            "elapsed_seconds": elapsed,
+            "result": parsed,
+        }
+        if cp.returncode != 0 and (cp.stderr or "").strip():
+            entry["stderr"] = (cp.stderr or "").strip()[-1000:]
+        return entry
+
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0:
         return {
+            "index": index,
+            "action": action,
+            "name": label,
+            "exit_code": 124,
+            "ok": False,
+            "run_id": None,
+            "elapsed_seconds": 0.0,
+            "result": None,
+            "cleanup_verified": True,
+            "error": "batch_timeout_exceeded_before_start",
+        }
+
+    # Use Popen so on timeout we can ask the child controller to cancel cooperatively
+    # (stopping its managed Codex process group and finalizing state) and then verify cleanup.
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if prompt_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    try:
+        stdout_text, stderr_text = proc.communicate(input=prompt_text, timeout=remaining)
+        elapsed = round(time.monotonic() - t0, 3)
+        run_id, parsed = _parse_child_cli_output(stdout_text or "")
+        entry = {
+            "index": index,
+            "action": action,
+            "name": label,
+            "exit_code": int(proc.returncode or 0),
+            "ok": proc.returncode == 0,
+            "run_id": run_id,
+            "elapsed_seconds": elapsed,
+            "result": parsed,
+        }
+        if proc.returncode != 0 and (stderr_text or "").strip():
+            entry["stderr"] = (stderr_text or "").strip()[-1000:]
+        return entry
+    except subprocess.TimeoutExpired as timeout_exc:
+        # 1) Ask child controller to cancel gracefully so it tears down its managed Codex process.
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        partial_output = timeout_exc.output or ""
+        stdout_text = partial_output.decode("utf-8", "replace") if isinstance(partial_output, bytes) else partial_output
+        stderr_text = ""
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                stdout_text, stderr_text = proc.communicate(timeout=3.0)
+
+        elapsed = round(time.monotonic() - t0, 3)
+        run_id, parsed = _parse_child_cli_output(stdout_text or "")
+
+        # 2) Verify managed Codex process cleanup via run journal; terminate directly if still alive.
+        cleanup_verified = False
+        cleanup_error: str | None = None
+        state_dir = get_state_dir(state_dir_override)
+        run_data: dict[str, Any] | None = None
+        if run_id:
+            run_data = read_json_safe(state_dir / "runs" / f"{run_id}.json")
+        if proc.poll() is None:
+            cleanup_error = "controller_exit_not_verified"
+        elif isinstance(run_data, dict) and run_data.get("controller_pid") == proc.pid:
+            c_pid = run_data.get("child_pid")
+            if run_data.get("child_cleanup_verified") is True:
+                cleanup_verified = True
+            elif not c_pid:
+                cleanup_error = "controller_exited_without_recorded_child"
+            else:
+                token = run_data.get("child_group_token")
+                c_ctime = run_data.get("child_ctime")
+                if os.name != "nt" and not token:
+                    cleanup_error = "managed_group_identity_unavailable"
+                elif os.name == "nt" and not run_data.get("job_object_assigned"):
+                    cleanup_error = "child_was_not_assigned_to_job_object"
+                else:
+                    cleanup_verified = terminate_process_tree(c_pid, c_ctime, group_token=token)
+                    if not cleanup_verified:
+                        cleanup_error = f"managed_child_exit_not_verified(pid={c_pid})"
+        else:
+            cleanup_error = "controller_exited_without_verifiable_run"
+
+        entry = {
             "index": index,
             "action": action,
             "name": label,
@@ -7888,23 +8133,14 @@ def _run_batch_job(
             "run_id": run_id,
             "elapsed_seconds": elapsed,
             "result": parsed,
+            "cleanup_verified": cleanup_verified,
             "error": f"batch_timeout_after_{elapsed}s",
         }
-    elapsed = round(time.monotonic() - t0, 3)
-    run_id, parsed = _parse_child_cli_output(cp.stdout or "")
-    entry: dict[str, Any] = {
-        "index": index,
-        "action": action,
-        "name": label,
-        "exit_code": int(cp.returncode),
-        "ok": cp.returncode == 0,
-        "run_id": run_id,
-        "elapsed_seconds": elapsed,
-        "result": parsed,
-    }
-    if cp.returncode != 0 and (cp.stderr or "").strip():
-        entry["stderr"] = (cp.stderr or "").strip()[-1000:]
-    return entry
+        if cleanup_error:
+            entry["cleanup_error"] = cleanup_error
+        if (stderr_text or "").strip():
+            entry["stderr"] = (stderr_text or "").strip()[-1000:]
+        return entry
 
 
 def cmd_batch(args: argparse.Namespace) -> int:
@@ -8728,6 +8964,94 @@ _GC_NON_TERMINAL_STATES = frozenset(
 )
 
 
+def _resolve_state_dir_readonly(override: str | None = None) -> Path:
+    raw = override or os.environ.get("CODEX_SUBAGENT_HOME")
+    return Path(raw) if raw else DEFAULT_STATE_DIR
+
+
+def _collect_gc_log_files(logs_dir: Path, run: dict[str, Any], run_id: str) -> list[tuple[Path, Path]]:
+    """Collect (src_path, rel_path_under_logs_dir) for all log files owned by `run`.
+
+    Uses recorded `run["paths"]` (covering `logs/<alias>/turn-*` and `logs/_reviews/<run_id>/*`)
+    with safe fallback to `logs/_reviews/<run_id>/*` and legacy flat `logs/<run_id>.*`.
+    Rebase relative journal paths using their known run layout.
+    """
+    if not logs_dir.is_dir():
+        return []
+    logs_root = logs_dir.resolve()
+    candidates: list[Path] = []
+    agent = str(run.get("agent_name") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+        return []
+
+    recorded_paths = run.get("paths")
+    if isinstance(recorded_paths, dict):
+        for val in recorded_paths.values():
+            if isinstance(val, str) and val.strip():
+                path = Path(val)
+                owner = Path("_reviews", run_id) if agent == "_reviews" else Path(agent)
+                if agent != "_reviews" and validate_agent_name(agent):
+                    continue
+                expected_tail = Path("logs") / owner / path.name
+                if not path.is_absolute() and path.parts[-len(expected_tail.parts):] == expected_tail.parts:
+                    path = logs_root / owner / path.name
+                if path.is_absolute() and path.parent == logs_root / owner:
+                    candidates.append(path)
+
+    review_dir = logs_dir / "_reviews" / run_id
+    if review_dir.is_dir():
+        for p in sorted(review_dir.rglob("*")):
+            if p.is_file():
+                candidates.append(p)
+
+    for p in sorted(logs_dir.glob(f"{run_id}.*")):
+        if p.is_file():
+            candidates.append(p)
+
+    seen: set[str] = set()
+    collected: list[tuple[Path, Path]] = []
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            rel = resolved.relative_to(logs_root)
+        except (OSError, ValueError):
+            continue
+        if resolved != cand.absolute() or rel.parts[0] == "_archive":
+            continue
+        key = canonical_path_key(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        collected.append((resolved, rel))
+    return collected
+
+
+def _prune_empty_log_parents(start_dir: Path, stop_root: Path) -> None:
+    cur = start_dir.resolve()
+    stop = stop_root.resolve()
+    while cur != stop and stop in cur.parents:
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _gc_move(src: Path, dst: Path, root: Path) -> None:
+    """Never replace existing archive contents; finish an interrupted link/unlink on retry."""
+    if dst.resolve() != root.resolve() / dst.relative_to(root) or src.resolve() != src.absolute():
+        raise OSError("unexpected linked archive path")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        if not os.path.samefile(src, dst):
+            raise
+    src.unlink()
+
+
 def cmd_gc(args: argparse.Namespace) -> int:
     """Safely archive old terminal run journals (and optionally logs) out of active state/runs.
 
@@ -8735,12 +9059,23 @@ def cmd_gc(args: argparse.Namespace) -> int:
       - all runs belonging to active (non-archived) sessions
       - all non-terminal runs or runs with live/unknown orphan children
       - any terminal run newer than `--older-than-days`
+
+    In `--dry-run` mode, performs strictly read-only inspection (never creates directories,
+    locks, or registry.json, and never mutates any run journal).
+    When `--include-logs` is set, moves each run's logs BEFORE moving its run journal so a
+    partial I/O failure leaves the run journal in place and remains cleanly retryable.
     """
-    older_than_days = float(args.older_than_days)
-    if older_than_days < 0:
+    try:
+        older_than_days = float(args.older_than_days)
+    except (TypeError, ValueError):
+        older_than_days = float("nan")
+    if not math.isfinite(older_than_days) or older_than_days < 0:
         print(
             json.dumps(
-                {"error": "invalid_older_than_days", "detail": "--older-than-days must be >= 0"},
+                {
+                    "error": "invalid_older_than_days",
+                    "detail": "--older-than-days must be a finite number >= 0",
+                },
                 ensure_ascii=False,
             )
         )
@@ -8748,33 +9083,55 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     dry_run = bool(args.dry_run)
     include_logs = bool(args.include_logs)
-    state_dir = get_state_dir(args.state_dir)
+    state_dir = _resolve_state_dir_readonly(args.state_dir) if dry_run else get_state_dir(args.state_dir)
     runs_dir = state_dir / "runs"
     logs_dir = state_dir / "logs"
     runs_archive_dir = runs_dir / "archive"
-    logs_archive_dir = logs_dir / "archive"
+    logs_archive_dir = logs_dir / "_archive"
     now_epoch = time.time()
     cutoff_epoch = now_epoch - (older_than_days * 86400.0)
 
     archived_runs: list[str] = []
     archived_logs: list[str] = []
+    failed_runs: list[dict[str, Any]] = []
     skipped_active_session = 0
     skipped_non_terminal = 0
     skipped_recent = 0
 
-    with state_lock(state_dir):
-        reg = reconcile_state_locked(state_dir)
+    def _run_gc_pass(reg: Any, all_run_items: list[tuple[Path, dict[str, Any]]]) -> None:
+        nonlocal skipped_active_session, skipped_non_terminal, skipped_recent
         sessions = reg.get("sessions") if isinstance(reg, dict) else {}
-        active_agents = {
-            name
-            for name, sess in (sessions.items() if isinstance(sessions, dict) else ())
-            if isinstance(sess, dict) and not bool(sess.get("archived"))
+        archived_by_close = {
+            str(r.get("agent_name") or "")
+            for _, r in all_run_items
+            if r.get("kind") == "close" and r.get("state") == "completed" and r.get("agent_name")
         }
-
-        for rp in sorted(runs_dir.glob("*.json")):
-            run = read_run_journal_strict(rp)
-            if not isinstance(run, dict):
+        active_agents: set[str] = set()
+        if isinstance(sessions, dict):
+            for name, sess in sessions.items():
+                if isinstance(sess, dict) and not bool(sess.get("archived")) and name not in archived_by_close:
+                    active_agents.add(name)
+        # Any agent seen only in runs/ without an archived registry entry or completed close is active.
+        for _, r in all_run_items:
+            ag = str(r.get("agent_name") or "")
+            if not ag or ag == "_reviews":
                 continue
+            if ag in archived_by_close:
+                continue
+            sess = sessions.get(ag) if isinstance(sessions, dict) else None
+            if not (isinstance(sess, dict) and bool(sess.get("archived"))):
+                active_agents.add(ag)
+
+        candidates = list(all_run_items)
+        if include_logs and runs_archive_dir.is_dir() and runs_archive_dir.resolve() == runs_archive_dir.absolute():
+            for archived in sorted(runs_archive_dir.glob("*.json")):
+                if (runs_dir / archived.name).exists():
+                    continue
+                archive_run = read_run_journal_strict(archived)
+                if archive_run:
+                    candidates.append((archived, archive_run))
+        for rp, run in candidates:
+            already_archived = rp.parent == runs_archive_dir
             run_id = str(run.get("run_id") or rp.stem)
             rstate = str(run.get("state") or "")
             if rstate in _GC_NON_TERMINAL_STATES or run.get("orphan_child_alive"):
@@ -8796,21 +9153,69 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 skipped_recent += 1
                 continue
 
-            archived_runs.append(run_id)
-            if not dry_run:
-                runs_archive_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(rp, runs_archive_dir / rp.name)
+            journal_target = runs_archive_dir / rp.name
+            if not already_archived and os.path.lexists(journal_target):
+                try:
+                    if journal_target.is_symlink() or not os.path.samefile(rp, journal_target):
+                        raise FileExistsError(str(journal_target))
+                except OSError as exc:
+                    failed_runs.append({"run_id": run_id, "error": f"archive_journal_conflict: {exc}"})
+                    continue
+            log_items = _collect_gc_log_files(logs_dir, run, run_id) if include_logs else []
 
-            if include_logs and logs_dir.is_dir():
-                for lp in sorted(logs_dir.glob(f"{run_id}.*")):
-                    if not lp.is_file():
-                        continue
-                    archived_logs.append(lp.name)
-                    if not dry_run:
-                        logs_archive_dir.mkdir(parents=True, exist_ok=True)
-                        os.replace(lp, logs_archive_dir / lp.name)
+            if dry_run:
+                if not already_archived:
+                    archived_runs.append(run_id)
+                for _, rel in log_items:
+                    archived_logs.append(rel.as_posix())
+                continue
 
-    out = {
+            # Move logs FIRST so any partial I/O failure leaves runs/<run_id>.json intact for retry.
+            moved_logs_for_run: list[str] = []
+            log_error: str | None = None
+            for src_log, rel in log_items:
+                dst_log = logs_archive_dir / rel
+                try:
+                    _gc_move(src_log, dst_log, logs_dir)
+                    moved_logs_for_run.append(rel.as_posix())
+                    _prune_empty_log_parents(src_log.parent, logs_dir)
+                except OSError as exc:
+                    log_error = f"failed_to_archive_log({rel.as_posix()}): {exc}"
+                    break
+
+            archived_logs.extend(moved_logs_for_run)
+            if log_error is not None:
+                failed_runs.append({"run_id": run_id, "error": log_error})
+                continue
+
+            if already_archived:
+                continue
+            try:
+                _gc_move(rp, runs_archive_dir / rp.name, runs_dir)
+                archived_runs.append(run_id)
+            except OSError as exc:
+                failed_runs.append({"run_id": run_id, "error": f"failed_to_archive_run: {exc}"})
+
+    if dry_run:
+        if runs_dir.is_dir():
+            reg_ro = read_json_safe(state_dir / "registry.json")
+            items_ro: list[tuple[Path, dict[str, Any]]] = []
+            for rp in sorted(runs_dir.glob("*.json")):
+                run_ro = read_run_journal_strict(rp)
+                if isinstance(run_ro, dict):
+                    items_ro.append((rp, run_ro))
+            _run_gc_pass(reg_ro, items_ro)
+    else:
+        with state_lock(state_dir):
+            reg = reconcile_state_locked(state_dir)
+            items_rw: list[tuple[Path, dict[str, Any]]] = []
+            for rp in sorted(runs_dir.glob("*.json")):
+                run_rw = read_run_journal_strict(rp)
+                if isinstance(run_rw, dict):
+                    items_rw.append((rp, run_rw))
+            _run_gc_pass(reg, items_rw)
+
+    out: dict[str, Any] = {
         "command": "gc",
         "dry_run": dry_run,
         "older_than_days": older_than_days,
@@ -8818,12 +9223,15 @@ def cmd_gc(args: argparse.Namespace) -> int:
         "archived_run_count": len(archived_runs),
         "archived_runs": archived_runs,
         "archived_log_count": len(archived_logs),
+        "archived_logs": archived_logs,
         "skipped_active_session": skipped_active_session,
         "skipped_non_terminal": skipped_non_terminal,
         "skipped_recent": skipped_recent,
     }
+    if failed_runs:
+        out["failed_runs"] = failed_runs
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if not failed_runs else 1
 
 
 # ---------------------------------------------------------------------------
