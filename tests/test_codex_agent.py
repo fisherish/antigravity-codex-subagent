@@ -2132,10 +2132,15 @@ def test_script_batch_entrypoint(tmp: pathlib.Path) -> None:
         "cwd": str(tmp),
         "skip_rollout_check": True,
     }
+    isolated = subprocess.run(
+        [sys.executable, "-I", str(CA_PATH), "--help"],
+        cwd=tmp, capture_output=True, text=True, timeout=30,
+    )
+    assert isolated.returncode == 0, isolated.stderr
     cp = subprocess.run(
         [sys.executable, str(CA_PATH), "--state-dir", str(tmp / "entrypoint-state"), "batch", "--spec", "-"],
         cwd=tmp,
-        env={**os.environ, "CODEX_HOME": str(tmp / "entrypoint-home"), "PYTHONPATH": ""},
+        env={**os.environ, "CODEX_HOME": str(tmp / "entrypoint-home"), "PYTHONPATH": "", "PYTHONSAFEPATH": "1"},
         input=json.dumps({"jobs": [job]}),
         capture_output=True,
         text=True,
@@ -2211,7 +2216,7 @@ def test_close_worktree_recovery(tmp: pathlib.Path) -> None:
         assert reg["sessions"][name]["archived"] and not staged.exists() and not gitdir.exists(), reg
         if replace_original:
             assert (original / "foreign.txt").read_text(encoding="utf-8") == "must survive"
-            assert pathlib.Path(git(original, "rev-parse", "--show-toplevel").strip()) == original
+            assert pathlib.Path(git(original, "rev-parse", "--show-toplevel").strip()).samefile(original)
             assert git(original, "status", "--porcelain").strip() == "?? foreign.txt"
         else:
             assert not original.exists()
