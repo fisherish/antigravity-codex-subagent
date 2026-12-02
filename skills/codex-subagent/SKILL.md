@@ -108,9 +108,11 @@ $spec = @'
 '@
 $spec | python $py batch --spec - --max-parallel 4
 ```
-- Supported job actions: `spawn` (default), `send`, `fork`, `review`.
+- Supported job actions: `spawn` (default), `send`, `fork`, `adopt`, `review`.
 - Duplicate target agent aliases in the same batch are rejected upfront (exit `2`).
 - Returns one unified JSON summary (`total_jobs`, `succeeded`, `failed`, `elapsed_seconds`, `results` in original order); exits `0` when all jobs succeed and `1` if any job fails (still emitting full structured results for every job).
+- `--diff-budget-chars <N>` divides N among `with_diff` jobs that inherit the batch limit. Each job's share sets its per-patch text limit. A result can contain several patches plus file lists and statistics. Jobs with explicit `diff_max_chars` use the supplied limit.
+- `--timeout <seconds>` sets a shared execution deadline. Cleanup can extend the time before the batch returns. For a job with exit code 124, check `cleanup_verified` before reassigning its files. A false value means the controller could not confirm cleanup.
 
 ### Continue an existing session after its previous turn ends (`send`)
 `send` is strictly **turn-based** (appends a follow-up instruction after the previous turn finishes; concurrent `send` to the same session fails fast with exit code `3`). You may upgrade `--model` or `--effort` mid-session:
@@ -166,7 +168,11 @@ python $py close <alias> --archive-codex                    # Safe default: arch
 python $py close <alias> --archive-codex --remove-worktree  # Safe cleanup: refuses if worktree is dirty or shared with active peer
 python $py update --check           # Check Git remote for plugin updates without modifying files
 python $py update                   # Safe manual fast-forward sync (`git pull --ff-only`) if working tree is clean
+python $py gc --dry-run             # Preview old terminal runs eligible for archival out of active runs/
+python $py gc --older-than-days 14 --include-logs  # Safely archive old terminal runs & logs (preserves active/non-terminal runs)
 ```
+
+GC stores journals in `runs/archive/` and logs in `logs/_archive/`. You can run `gc --include-logs` later to collect logs for previously archived journals. A failed move is reported per run and can be retried. Preview the same selection with `--dry-run`.
 
 ---
 
