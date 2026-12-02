@@ -2148,6 +2148,93 @@ def test_script_batch_entrypoint(tmp: pathlib.Path) -> None:
     print("[PASS] Script entrypoint and batch child run outside the checkout")
 
 
+def test_close_worktree_recovery(tmp: pathlib.Path) -> None:
+    def prepare(name: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        repo = tmp / name / "repo"
+        state = repo.parent / "state"
+        wt = repo.parent / "managed"
+        init_git_repo(repo)
+        (repo / "tracked.txt").write_text("original\n", encoding="utf-8")
+        git(repo, "add", "tracked.txt")
+        git(repo, "commit", "-m", "base")
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(execution, "execute_codex_turn", side_effect=_make_fake_turn()):
+            rc, output = run_cli(["--state-dir", str(state), "spawn", "--name", name, "--cwd", str(repo),
+                                  "--worktree-dir", str(wt), "--prompt", "test"])
+        assert rc == 0, output
+        return repo, state, wt
+
+    for name, replace_original in (("restore", False), ("reuse", True)):
+        repo, state, original = prepare(name)
+        close_args = ["--state-dir", str(state), "close", name, "--remove-worktree"]
+        real_popen = subprocess.Popen
+        removal_targets = []
+
+        def fail_after_move(command, *args, **kwargs):
+            if isinstance(command, list) and command[:3] == ["git", "worktree", "remove"]:
+                staged = pathlib.Path(command[-1])
+                assert staged != original and not original.exists()
+                assert (staged / "tracked.txt").read_text(encoding="utf-8") == "original\n"
+                removal_targets.append(staged)
+                if replace_original:
+                    git(repo, "worktree", "add", "--detach", str(original), "HEAD")
+                    (original / "foreign.txt").write_text("must survive", encoding="utf-8")
+                # Fail this real Git child after the real move and unlock have finished.
+                command = [*command, "--invalid-test-option"]
+            return real_popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=fail_after_move):
+            rc, output = run_cli(close_args)
+        assert rc == 1 and json.loads(output)["error"] == "worktree_remove_failed", output
+        assert len(removal_targets) == 1, removal_targets
+        staged, = removal_targets
+        journals = [json.loads(p.read_text(encoding="utf-8")) for p in (state / "runs").glob("*.json")]
+        failed, = [j for j in journals if j["kind"] == "close"]
+        assert failed["tracked_children"] == [] and failed["worktree_remove_attempted"], failed
+        assert failed["worktree_intact"] and failed["worktree_relocked"], failed
+        owned = staged if replace_original else original
+        gitdir = pathlib.Path(git(owned, "rev-parse", "--absolute-git-dir").strip())
+        assert (gitdir / "locked").is_file()
+        if replace_original:
+            assert failed["state"] == "close_needs_recovery" and not failed["rollback_complete"], failed
+            assert pathlib.Path(failed["staged_worktree_path"]) == staged and staged.is_dir()
+            assert (original / "foreign.txt").read_text(encoding="utf-8") == "must survive"
+        else:
+            assert failed["state"] == "failed" and failed["rollback_complete"], failed
+            assert failed["worktree_restored"] and failed["staged_worktree_path"] is None
+            assert not staged.exists() and (original / "tracked.txt").read_text(encoding="utf-8") == "original\n"
+
+        # A fresh invocation must remove only the owned tree, even when its old path is occupied.
+        rc, output = run_cli(close_args)
+        assert rc == 0, output
+        reg = json.loads((state / "registry.json").read_text(encoding="utf-8"))
+        assert reg["sessions"][name]["archived"] and not staged.exists() and not gitdir.exists(), reg
+        if replace_original:
+            assert (original / "foreign.txt").read_text(encoding="utf-8") == "must survive"
+            assert pathlib.Path(git(original, "rev-parse", "--show-toplevel").strip()) == original
+            assert git(original, "status", "--porcelain").strip() == "?? foreign.txt"
+        else:
+            assert not original.exists()
+
+    repo, state, original = prepare("committed")
+    cp = subprocess.run(
+        [sys.executable, str(CA_PATH), "--state-dir", str(state), "close", "committed", "--remove-worktree"],
+        cwd=repo, capture_output=True, text=True, timeout=45,
+        env={**os.environ, "CODEX_AGENT_TEST_CRASH_AFTER_CLOSE_COMPLETE_WRITE": "1"},
+    )
+    assert cp.returncode == 98, (cp.returncode, cp.stdout, cp.stderr)
+    close_id = next(line.split("=", 1)[1] for line in cp.stdout.splitlines() if line.startswith("CLOSE_RUN_ID="))
+    journal = state / "runs" / (close_id + ".json")
+    committed = journal.read_bytes()
+    assert json.loads(committed)["state"] == "completed" and not original.exists()
+    reg = json.loads((state / "registry.json").read_text(encoding="utf-8"))
+    assert not reg["sessions"]["committed"]["archived"]
+    rc, output = run_cli(["--state-dir", str(state), "inspect", "committed"])
+    assert rc == 0 and json.loads(output)["session"]["archived"], output
+    assert journal.read_bytes() == committed
+    print("[PASS] Close restores failed removal, protects a replacement worktree, and reconciles a committed close after interruption")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="codex_subagent_tests_") as td:
         tmp = pathlib.Path(td)
@@ -2161,6 +2248,7 @@ def main() -> int:
         test_adopt_external_thread(tmp)
         test_hardening_batch_budget_and_gc(tmp)
         test_script_batch_entrypoint(tmp)
+        test_close_worktree_recovery(tmp)
     print("\nALL TESTS PASSED.")
     return 0
 
