@@ -20,12 +20,13 @@ Covers:
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import time
 import os
 import pathlib
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,25 +35,21 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CA_PATH = REPO_ROOT / "skills" / "codex-subagent" / "scripts" / "codex_agent.py"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "codex-subagent" / "scripts"
+CA_PATH = SCRIPTS_DIR / "codex_agent.py"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from codex_subagent import batch, cli, codex, compact_gate, execution, gc, processes, registry, storage, threads
 
 
-def load_ca():
-    spec = importlib.util.spec_from_file_location("codex_agent_test_mod", CA_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def run_cli(ca, argv: list[str], *, stdin_text: str | None = None) -> tuple[int, str]:
+def run_cli(argv: list[str], *, stdin_text: str | None = None) -> tuple[int, str]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         if stdin_text is not None:
             with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)):
-                rc = ca.main(argv)
+                rc = cli.main(argv)
         else:
-            rc = ca.main(argv)
+            rc = cli.main(argv)
     return rc, buf.getvalue()
 
 
@@ -81,7 +78,6 @@ def init_git_repo(repo: pathlib.Path, branch: str = "main") -> None:
 
 
 def _make_fake_turn(
-    ca,
     *,
     status: str = "done",
     report_valid: bool = True,
@@ -115,16 +111,16 @@ def _make_fake_turn(
             if report_valid
             else None
         )
-        run_record["finished_at"] = ca.now_iso()
-        ca.atomic_write_json(run_path, run_record)
-        with ca.state_lock(state_dir):
-            ca.reconcile_state_locked(state_dir)
+        run_record["finished_at"] = storage.now_iso()
+        storage.atomic_write_json(run_path, run_record)
+        with storage.state_lock(state_dir):
+            registry.reconcile_state_locked(state_dir)
         return run_record
 
     return _fake_exec
 
 
-def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
+def test_oneshot_guardrails(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_oneshot_guard"
     repo = tmp / "repo_oneshot_guard"
     init_git_repo(repo)
@@ -133,7 +129,6 @@ def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
     git(repo, "commit", "-m", "init")
 
     rc, out = run_cli(
-        ca,
         [
             "--state-dir", str(state_dir),
             "spawn", "--name", "bad-wt", "--cwd", str(repo),
@@ -143,7 +138,6 @@ def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
     assert rc == 2 and json.loads(out).get("error") == "oneshot_disallows_worktree", out
 
     rc2, out2 = run_cli(
-        ca,
         [
             "--state-dir", str(state_dir),
             "spawn", "--name", "bad-wtd", "--cwd", str(repo),
@@ -154,7 +148,6 @@ def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
 
     try:
         run_cli(
-            ca,
             [
                 "--state-dir", str(state_dir),
                 "spawn", "--name", "bad-neg", "--cwd", str(repo),
@@ -165,27 +158,27 @@ def test_oneshot_guardrails(ca, tmp: pathlib.Path) -> None:
     except SystemExit as exc:
         assert exc.code == 2
 
-    rc_l, out_l = run_cli(ca, ["--state-dir", str(state_dir), "list", "--all"])
+    rc_l, out_l = run_cli(["--state-dir", str(state_dir), "list", "--all"])
     assert rc_l == 0 and json.loads(out_l)["count"] == 0
 
     # Default turn timeout is 1800s (30 min) across all turn commands, and honors CODEX_SUBAGENT_DEFAULT_TIMEOUT
     clean_timeout_env = {k: v for k, v in os.environ.items() if k != "CODEX_SUBAGENT_DEFAULT_TIMEOUT"}
     with mock.patch.dict(os.environ, clean_timeout_env, clear=True):
-        parser_def = ca.build_parser()
+        parser_def = cli.build_parser()
         assert parser_def.parse_args(["spawn", "--name", "a", "--cwd", str(repo)]).timeout == 1800
         assert parser_def.parse_args(["send", "a"]).timeout == 1800
         assert parser_def.parse_args(["fork", "a", "--new-name", "b"]).timeout == 1800
         assert parser_def.parse_args(["adopt", "--thread", "01a230a6-269b-76d0-81ac-8cd8f108fddf", "--name", "c"]).timeout == 1800
         assert parser_def.parse_args(["review", "--cwd", str(repo)]).timeout == 1800
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_DEFAULT_TIMEOUT": "2400"}):
-        assert ca.build_parser().parse_args(["spawn", "--name", "a", "--cwd", str(repo)]).timeout == 2400
+        assert cli.build_parser().parse_args(["spawn", "--name", "a", "--cwd", str(repo)]).timeout == 2400
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_DEFAULT_TIMEOUT": "0"}):
-        assert ca.build_parser().parse_args(["adopt", "--thread", "01a230a6-269b-76d0-81ac-8cd8f108fddf", "--name", "c"]).timeout == 0
+        assert cli.build_parser().parse_args(["adopt", "--thread", "01a230a6-269b-76d0-81ac-8cd8f108fddf", "--name", "c"]).timeout == 0
 
     print("[PASS] T1: --oneshot + --worktree guardrails, --diff-max-chars & 1800s default timeout validation")
 
 
-def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
+def test_oneshot_and_with_diff(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_oneshot_life"
     work = tmp / "work_oneshot_life"
     work.mkdir(parents=True)
@@ -193,8 +186,8 @@ def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
     keep.write_text("important\n", encoding="utf-8")
 
     # 1) status=done + valid -> auto-archived
-    fake_done = _make_fake_turn(ca, status="done", report_valid=True)
-    orig_popen = ca.subprocess.Popen
+    fake_done = _make_fake_turn(status="done", report_valid=True)
+    orig_popen = subprocess.Popen
 
     class FakeArchiveProc:
         pid = os.getpid()
@@ -214,14 +207,13 @@ def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
             return FakeArchiveProc()
         return orig_popen(cmd, *a, **kw)
 
-    with mock.patch.object(ca, "execute_codex_turn", side_effect=fake_done), \
-         mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-         mock.patch.object(ca, "_is_codex_session_already_archived", return_value=False), \
-         mock.patch.object(ca.subprocess, "Popen", side_effect=patched_popen), \
-         mock.patch.object(ca, "_resume_suspended_process", return_value=True), \
-         mock.patch.object(ca.WindowsKillOnCloseJob, "assign", return_value=True):
+    with mock.patch.object(execution, "execute_codex_turn", side_effect=fake_done), \
+         mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+         mock.patch.object(codex, "_is_codex_session_already_archived", return_value=False), \
+         mock.patch.object(subprocess, "Popen", side_effect=patched_popen), \
+         mock.patch.object(processes, "_resume_suspended_process", return_value=True), \
+         mock.patch.object(processes.WindowsKillOnCloseJob, "assign", return_value=True):
         rc, out = run_cli(
-            ca,
             [
                 "--state-dir", str(state_dir),
                 "spawn", "--name", "oneshot-done", "--cwd", str(work),
@@ -234,11 +226,10 @@ def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
     assert keep.exists()
 
     # 2) status=needs_guidance -> stays open
-    fake_ng = _make_fake_turn(ca, status="needs_guidance", report_valid=True)
-    with mock.patch.object(ca, "execute_codex_turn", side_effect=fake_ng), \
-         mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
+    fake_ng = _make_fake_turn(status="needs_guidance", report_valid=True)
+    with mock.patch.object(execution, "execute_codex_turn", side_effect=fake_ng), \
+         mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
         rc2, out2 = run_cli(
-            ca,
             [
                 "--state-dir", str(state_dir),
                 "spawn", "--name", "oneshot-ng", "--cwd", str(work),
@@ -259,11 +250,10 @@ def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
     def mutate(wt_dir: pathlib.Path):
         (wt_dir / "code.py").write_text("\n".join(f"line_{i} = {i}" for i in range(80)) + "\n", encoding="utf-8")
 
-    fake_wt = _make_fake_turn(ca, status="done", report_valid=True, mutate_fn=mutate)
-    with mock.patch.object(ca, "execute_codex_turn", side_effect=fake_wt), \
-         mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
+    fake_wt = _make_fake_turn(status="done", report_valid=True, mutate_fn=mutate)
+    with mock.patch.object(execution, "execute_codex_turn", side_effect=fake_wt), \
+         mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
         rc3, out3 = run_cli(
-            ca,
             [
                 "--state-dir", str(state_dir),
                 "spawn", "--name", "wt-diff", "--cwd", str(repo),
@@ -278,7 +268,7 @@ def test_oneshot_and_with_diff(ca, tmp: pathlib.Path) -> None:
     print("[PASS] T2: --oneshot lifecycle & --with-diff inline bounded diff")
 
 
-def test_git_update_module(ca, tmp: pathlib.Path) -> None:
+def test_git_update_module(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_update"
     bare = tmp / "remote.git"
     bare.mkdir(parents=True)
@@ -297,7 +287,7 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     git(tmp, "clone", str(bare), str(local_clone))
 
     # 1) Already up to date
-    rc, out = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
+    rc, out = run_cli(["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
     j = json.loads(out)
     assert rc == 0 and j["status"] == "up_to_date" and j["updated"] is False, j
 
@@ -309,14 +299,14 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     git(upstream_work, "push", "origin", "main")
 
     # 2) --check reports update_available without modifying local files
-    rc, out = run_cli(ca, ["--state-dir", str(state_dir), "update", "--check", "--repo-dir", str(local_clone)])
+    rc, out = run_cli(["--state-dir", str(state_dir), "update", "--check", "--repo-dir", str(local_clone)])
     j = json.loads(out)
     assert rc == 0 and j["status"] == "update_available" and j["behind_count"] == 1, j
     assert (local_clone / "README.md").read_text(encoding="utf-8").strip() == "v1"
 
     # 3) Dirty worktree refuses update (exit 4, does not clobber local edit)
     (local_clone / "local_note.txt").write_text("dirty\n", encoding="utf-8")
-    rc, out = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
+    rc, out = run_cli(["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
     j = json.loads(out)
     assert rc == 4 and j["status"] == "skipped_dirty_worktree" and j["updated"] is False, j
     assert (local_clone / "local_note.txt").read_text(encoding="utf-8").strip() == "dirty"
@@ -325,7 +315,6 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     clean_env = {k: v for k, v in os.environ.items() if k != "CODEX_SUBAGENT_AUTO_UPDATE"}
     with mock.patch.dict(os.environ, clean_env, clear=True):
         rc_def, out_def = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
             stdin_text='{"hookEventName":"SessionStart"}',
         )
@@ -335,7 +324,6 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     # 5) Opt-in auto mode on dirty tree returns exit 0 with helpful injectSteps notice
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
         rc_h, out_h = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
             stdin_text='{"hookEventName":"SessionStart"}',
         )
@@ -348,7 +336,6 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     # 6) Opt-in auto mode with cooldown skips network immediately and prints {}
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
         rc_cd, out_cd = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "update", "--hook", "--cooldown-hours", "24", "--repo-dir", str(local_clone)],
             stdin_text="{}",
         )
@@ -357,7 +344,6 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     # 7) Opt-in auto mode with --force performs clean fast-forward auto-sync!
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "auto"}):
         rc_sync, out_sync = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
             stdin_text="{}",
         )
@@ -368,7 +354,6 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     # 8) CODEX_SUBAGENT_AUTO_UPDATE=off disables hook completely
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_AUTO_UPDATE": "off"}):
         rc_off, out_off = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "update", "--hook", "--force", "--repo-dir", str(local_clone)],
             stdin_text="{}",
         )
@@ -381,7 +366,7 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     git(upstream_work, "commit", "-m", "release v1.1.2")
     git(upstream_work, "push", "origin", "main")
     with mock.patch.dict(os.environ, clean_env, clear=True):
-        rc_man, out_man = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
+        rc_man, out_man = run_cli(["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
     jman = json.loads(out_man)
     assert rc_man == 0 and jman["status"] == "updated" and jman["version_after"] == "1.1.2", jman
 
@@ -397,20 +382,20 @@ def test_git_update_module(ca, tmp: pathlib.Path) -> None:
     git(local_clone, "add", "local_only.txt")
     git(local_clone, "commit", "-m", "local diverged commit")
 
-    rc_div, out_div = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
+    rc_div, out_div = run_cli(["--state-dir", str(state_dir), "update", "--repo-dir", str(local_clone)])
     jdiv = json.loads(out_div)
     assert rc_div == 4 and jdiv["status"] == "skipped_diverged" and jdiv["ahead_count"] == 1 and jdiv["behind_count"] == 1, jdiv
 
     # 11) Non-git directory returns not_a_git_repo cleanly
     non_git = tmp / "plain_dir"
     non_git.mkdir()
-    rc_ng, out_ng = run_cli(ca, ["--state-dir", str(state_dir), "update", "--repo-dir", str(non_git)])
+    rc_ng, out_ng = run_cli(["--state-dir", str(state_dir), "update", "--repo-dir", str(non_git)])
     assert rc_ng == 1 and json.loads(out_ng)["status"] == "not_a_git_repo"
 
     print("[PASS] T3: Git update module (default manual, opt-in auto hook, dirty guard, cooldown, ff-only, diverged, non-git)")
 
 
-def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
+def test_batch_unified_return(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_batch"
     work = tmp / "work_batch"
     work.mkdir(parents=True)
@@ -423,12 +408,12 @@ def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
         ]
     })
     rc_dup, out_dup = run_cli(
-        ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=dup_spec
+        ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=dup_spec
     )
     assert rc_dup == 2 and json.loads(out_dup)["error"] == "duplicate_batch_agent_name", out_dup
 
     rc_empty, out_empty = run_cli(
-        ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text='{"jobs": []}'
+        ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text='{"jobs": []}'
     )
     assert rc_empty == 2 and json.loads(out_empty)["error"] == "invalid_batch_jobs", out_empty
 
@@ -459,9 +444,9 @@ def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
         ]
     })
     with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-batch-1"}), \
-         mock.patch.object(ca.subprocess, "run", side_effect=fake_subproc_run):
+         mock.patch.object(subprocess, "run", side_effect=fake_subproc_run):
         rc_ok, out_ok = run_cli(
-            ca, ["--state-dir", str(state_dir), "batch", "--spec", "-", "--max-parallel", "2"], stdin_text=spec_ok
+            ["--state-dir", str(state_dir), "batch", "--spec", "-", "--max-parallel", "2"], stdin_text=spec_ok
         )
     assert rc_ok == 0, out_ok
     j_ok = json.loads(out_ok)
@@ -471,7 +456,7 @@ def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
     assert all(e.get("CODEX_SUBAGENT_IN_BATCH") == "1" for e in captured_envs)
 
     # Single compact-gate marker written with both runs
-    marker_path = ca._compact_gate_marker_path(state_dir, "conv-batch-1")
+    marker_path = compact_gate._compact_gate_marker_path(state_dir, "conv-batch-1")
     marker = json.loads(marker_path.read_text(encoding="utf-8"))
     assert marker["pending"] is True and len(marker["runs"]) == 2, marker
 
@@ -480,9 +465,9 @@ def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
         {"action": "spawn", "name": "worker-ok", "cwd": str(work), "prompt": "ok"},
         {"action": "spawn", "name": "worker-fail", "cwd": str(work), "prompt": "fail"},
     ])
-    with mock.patch.object(ca.subprocess, "run", side_effect=fake_subproc_run):
+    with mock.patch.object(subprocess, "run", side_effect=fake_subproc_run):
         rc_mix, out_mix = run_cli(
-            ca, ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=spec_mix
+            ["--state-dir", str(state_dir), "batch", "--spec", "-"], stdin_text=spec_mix
         )
     assert rc_mix == 1, out_mix
     j_mix = json.loads(out_mix)
@@ -491,7 +476,7 @@ def test_batch_unified_return(ca, tmp: pathlib.Path) -> None:
     print("[PASS] T4: Multi-subagent unified batch (validation, parallel barrier, single marker, partial failure)")
 
 
-def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
+def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_gate"
     tr = tmp / "transcript.jsonl"
     conv_id = "conv-gate-test"
@@ -508,30 +493,30 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
 
     # 1) Normal chat with no Codex marker -> allow {}
     write_tr([{"step_index": 10, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 300), "input_tokens": 5000, "cache_read_tokens": 250000}])
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
 
     # 2) Codex returned in 120s (<= 180s) even with 250k -> allow {}
     write_tr([{"step_index": 11, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 120), "input_tokens": 5000, "cache_read_tokens": 245000}])
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-fast", "agent_name": "a1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-fast", "agent_name": "a1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
 
     # 3) Codex returned in 240s (> 180s) but context is 190k (< 200k) -> allow {}
     write_tr([{"step_index": 12, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 10000, "cache_read_tokens": 180000}])
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-small", "agent_name": "a2"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-small", "agent_name": "a2"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
 
     # 4) Codex returned in 240s (> 180s) AND context is 220k (>= 200k) -> terminate with 1 actionable warning!
     write_tr([{"step_index": 13, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 15000, "cache_read_tokens": 205000}])
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-1", "agent_name": "worker-1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
-    res_gate = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-1", "agent_name": "worker-1"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    res_gate = compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
     assert res_gate.get("terminationBehavior") == "terminate" and "injectSteps" in res_gate, res_gate
     msg = res_gate["injectSteps"][0]["errorMessage"]["userMessage"]
     assert "run-heavy-1" in msg and "220k" in msg, msg
 
     # 5) Multi-subagent deduplication: Worker 2 finishes 10s later on the SAME planner step (13) before user responds
     # -> pauses with compact notice (paired with errorMessage so Antigravity halts invocation reliably) without repeating the long banner!
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-2", "agent_name": "worker-2"}], conversation_id=conv_id, now_epoch=base_epoch + 9)
-    res_dup = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 10)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-2", "agent_name": "worker-2"}], conversation_id=conv_id, now_epoch=base_epoch + 9)
+    res_dup = compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 10)
     assert res_dup.get("terminationBehavior") == "terminate" and "Still paused" in res_dup["injectSteps"][0]["errorMessage"]["userMessage"], res_dup
 
     # 6) User replies "继续" directly without compacting -> pending is False & USER_INPUT after planner -> allow {}!
@@ -539,34 +524,34 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         {"step_index": 13, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 15000, "cache_read_tokens": 205000},
         {"step_index": 14, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso_at(base_epoch + 20)},
     ])
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 21) == {}
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 21) == {}
 
     # Even if a marker arrives right after user explicitly replied on step 14 -> allow {}
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-3", "agent_name": "worker-3"}], conversation_id=conv_id, now_epoch=base_epoch + 21)
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 22) == {}
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-heavy-3", "agent_name": "worker-3"}], conversation_id=conv_id, now_epoch=base_epoch + 21)
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch + 22) == {}
 
     # 7) After /compact (CHECKPOINT step after planner) -> allow {}
     write_tr([
         {"step_index": 15, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 300), "input_tokens": 250000, "cache_read_tokens": 0},
         {"step_index": 16, "type": "CHECKPOINT", "created_at": iso_at(base_epoch - 5)},
     ])
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-post-cp", "agent_name": "worker-4"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
-    assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-post-cp", "agent_name": "worker-4"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
 
     # 8) Env overrides: off disables completely; lower custom thresholds trigger
     write_tr([{"step_index": 20, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 90), "input_tokens": 60000, "cache_read_tokens": 0}])
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-env-off", "agent_name": "w5"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-env-off", "agent_name": "w5"}], conversation_id=conv_id, now_epoch=base_epoch - 1)
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE": "off"}):
-        assert ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
+        assert compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch) == {}
 
     with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE": "on", "CODEX_SUBAGENT_COMPACT_GATE_SECONDS": "60", "CODEX_SUBAGENT_COMPACT_GATE_TOKENS": "50000"}):
-        res_custom = ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
+        res_custom = compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=base_epoch)
         assert res_custom.get("terminationBehavior") == "terminate" and "injectSteps" in res_custom, res_custom
 
     # 9) Inflight marker survives fast WaitMsBeforeAsync=500 parallel work and catches later NotificationTimeoutSeconds wakeup!
     payload_with_prompt = {**payload, "lastUserInput": "先跑长任务"}
     write_tr([{"step_index": 30, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 5), "input_tokens": 220000, "cache_read_tokens": 0}])
-    ca._record_compact_gate_inflight(
+    compact_gate._record_compact_gate_inflight(
         state_dir,
         inflight_key="run:run-long-1",
         runs=[{"run_id": "run-long-1", "agent_name": "long-worker"}],
@@ -574,32 +559,32 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         now_epoch=base_epoch - 5,
     )
     # 5s later (parallel work turn): allowed, and inflight remains intact
-    assert ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch) == {}
+    assert compact_gate.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch) == {}
     # 300s later (NotificationTimeoutSeconds=300 wakeup while still running): paused by gate!
-    res_timeout = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 295)
+    res_timeout = compact_gate.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 295)
     assert res_timeout.get("terminationBehavior") == "terminate" and "timeout wakeup" in res_timeout["injectSteps"][0]["errorMessage"]["userMessage"], res_timeout
     # Completion clears inflight and deduplicates against same planner step
-    ca._record_compact_gate_completion(
+    compact_gate._record_compact_gate_completion(
         state_dir,
         runs=[{"run_id": "run-long-1", "agent_name": "long-worker"}],
         conversation_id=conv_id,
         now_epoch=base_epoch + 320,
         clear_inflight_key="run:run-long-1",
     )
-    res_post_comp = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 321)
+    res_post_comp = compact_gate.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 321)
     assert res_post_comp.get("terminationBehavior") == "terminate" and "Still paused" in res_post_comp["injectSteps"][0]["errorMessage"]["userMessage"], res_post_comp
 
     # 10) Paused handbrake latch blocks unrelated NON-Codex background wakeups (pending=False, inflight={})
     # until the user explicitly replies or compacts!
-    res_non_codex = ca.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 340)
+    res_non_codex = compact_gate.evaluate_compact_gate(payload_with_prompt, state_dir=state_dir, now_epoch=base_epoch + 340)
     assert res_non_codex.get("terminationBehavior") == "terminate" and "Still paused" in res_non_codex["injectSteps"][0]["errorMessage"]["userMessage"], res_non_codex
 
     # User sends a new prompt ("继续") -> even before transcript.jsonl flushes USER_INPUT,
     # changed lastUserInput immediately releases the latch and allows invocation!
     payload_user_resume = {**payload, "lastUserInput": "继续"}
-    assert ca.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 345) == {}
+    assert compact_gate.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 345) == {}
     # Latch is now cleared -> normal non-Codex turn passes cleanly
-    assert ca.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 350) == {}
+    assert compact_gate.evaluate_compact_gate(payload_user_resume, state_dir=state_dir, now_epoch=base_epoch + 350) == {}
 
     # 11) >512 KiB tool output appended after pause & unreadable/missing transcript MUST NOT release pause!
     conv_big = "conv-gate-big-tail"
@@ -609,8 +594,8 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         json.dumps({"step_index": 40, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 240), "input_tokens": 10000, "cache_read_tokens": 230000}) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-big-1", "agent_name": "big-worker"}], conversation_id=conv_big, now_epoch=base_epoch - 1)
-    res_big_1 = ca.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-big-1", "agent_name": "big-worker"}], conversation_id=conv_big, now_epoch=base_epoch - 1)
+    res_big_1 = compact_gate.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch)
     assert res_big_1.get("terminationBehavior") == "terminate", res_big_1
 
     # Append >600 KiB of GENERIC tool output lines pushing step 40 well past the 512 KiB tail window
@@ -618,21 +603,21 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         big_chunk = "X" * 100000
         for idx in range(7):
             f.write(json.dumps({"step_index": 41 + idx, "type": "GENERIC", "source": "MODEL", "content": big_chunk}) + "\n")
-    res_big_2 = ca.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch + 5)
+    res_big_2 = compact_gate.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch + 5)
     assert res_big_2.get("terminationBehavior") == "terminate" and "Still paused" in res_big_2["injectSteps"][0]["errorMessage"]["userMessage"], res_big_2
 
     # Temporarily unreadable / missing transcriptPath (insufficient_evidence) also keeps pause active!
     p_big_missing_path = {"conversationId": conv_big, "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
-    res_big_missing = ca.evaluate_compact_gate(p_big_missing_path, state_dir=state_dir, now_epoch=base_epoch + 10)
+    res_big_missing = compact_gate.evaluate_compact_gate(p_big_missing_path, state_dir=state_dir, now_epoch=base_epoch + 10)
     assert res_big_missing.get("terminationBehavior") == "terminate" and "Still paused" in res_big_missing["injectSteps"][0]["errorMessage"]["userMessage"], res_big_missing
 
     p_big_nonexistent = {"conversationId": conv_big, "transcriptPath": str(tmp / "does_not_exist.jsonl"), "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
-    res_big_unreadable = ca.evaluate_compact_gate(p_big_nonexistent, state_dir=state_dir, now_epoch=base_epoch + 12)
+    res_big_unreadable = compact_gate.evaluate_compact_gate(p_big_nonexistent, state_dir=state_dir, now_epoch=base_epoch + 12)
     assert res_big_unreadable.get("terminationBehavior") == "terminate" and "Still paused" in res_big_unreadable["injectSteps"][0]["errorMessage"]["userMessage"], res_big_unreadable
 
     # Explicit user continuation ("继续") still unlocks even if transcript is unreadable
     p_big_user_override = {**p_big_nonexistent, "lastUserInput": "继续"}
-    assert ca.evaluate_compact_gate(p_big_user_override, state_dir=state_dir, now_epoch=base_epoch + 15) == {}
+    assert compact_gate.evaluate_compact_gate(p_big_user_override, state_dir=state_dir, now_epoch=base_epoch + 15) == {}
 
     # 12) Missing or unreadable transcriptPath MUST NOT consume pending completion notification!
     conv_nop = "conv-gate-no-path"
@@ -641,19 +626,19 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         json.dumps({"step_index": 50, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 250), "input_tokens": 5000, "cache_read_tokens": 240000}) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-nop-1", "agent_name": "nop-worker"}], conversation_id=conv_nop, now_epoch=base_epoch - 1)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-nop-1", "agent_name": "nop-worker"}], conversation_id=conv_nop, now_epoch=base_epoch - 1)
     # Call 1: missing transcriptPath -> allows {} without consuming pending
-    assert ca.evaluate_compact_gate({"conversationId": conv_nop, "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch) == {}
-    m_nop = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    assert compact_gate.evaluate_compact_gate({"conversationId": conv_nop, "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch) == {}
+    m_nop = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
     assert m_nop["pending"] is True, m_nop
     # Call 2: unreadable / nonexistent transcriptPath -> allows {} without consuming pending
-    assert ca.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tmp / "missing_tr.jsonl"), "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch + 1) == {}
-    m_nop2 = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    assert compact_gate.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tmp / "missing_tr.jsonl"), "hookEventName": "PreInvocation"}, state_dir=state_dir, now_epoch=base_epoch + 1) == {}
+    m_nop2 = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
     assert m_nop2["pending"] is True, m_nop2
     # Call 3: valid transcriptPath meeting threshold -> consumes pending and triggers pause!
-    res_nop = ca.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tr_nop), "hookEventName": "PreInvocation", "lastUserInput": "跑测试"}, state_dir=state_dir, now_epoch=base_epoch + 2)
+    res_nop = compact_gate.evaluate_compact_gate({"conversationId": conv_nop, "transcriptPath": str(tr_nop), "hookEventName": "PreInvocation", "lastUserInput": "跑测试"}, state_dir=state_dir, now_epoch=base_epoch + 2)
     assert res_nop.get("terminationBehavior") == "terminate" and "run-nop-1" in res_nop["injectSteps"][0]["errorMessage"]["userMessage"], res_nop
-    m_nop3 = json.loads(ca._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
+    m_nop3 = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_nop).read_text(encoding="utf-8"))
     assert m_nop3["pending"] is False and m_nop3["paused_planner_step"] == 50, m_nop3
 
     # 13) Missing lastUserInput vs same-text new message vs pure background wakeup
@@ -663,34 +648,34 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         json.dumps({"step_index": 60, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 260), "input_tokens": 5000, "cache_read_tokens": 250000}) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-1", "agent_name": "inp-worker"}], conversation_id=conv_inp, now_epoch=base_epoch - 1)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-1", "agent_name": "inp-worker"}], conversation_id=conv_inp, now_epoch=base_epoch - 1)
     p_inp_arm = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation", "lastUserInput": "继续", "lastUserInputId": "msg-1"}
-    res_inp_arm = ca.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch)
+    res_inp_arm = compact_gate.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch)
     assert res_inp_arm.get("terminationBehavior") == "terminate", res_inp_arm
 
     # Omitted lastUserInput -> MUST NOT falsely trigger user_changed_prompt!
     p_inp_omitted = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation"}
-    assert ca.evaluate_compact_gate(p_inp_omitted, state_dir=state_dir, now_epoch=base_epoch + 2).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate(p_inp_omitted, state_dir=state_dir, now_epoch=base_epoch + 2).get("terminationBehavior") == "terminate"
     # None or empty string replacing non-empty prompt -> MUST NOT release!
-    assert ca.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": None}, state_dir=state_dir, now_epoch=base_epoch + 3).get("terminationBehavior") == "terminate"
-    assert ca.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": ""}, state_dir=state_dir, now_epoch=base_epoch + 4).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": None}, state_dir=state_dir, now_epoch=base_epoch + 3).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": ""}, state_dir=state_dir, now_epoch=base_epoch + 4).get("terminationBehavior") == "terminate"
     # Pure background wakeup with same text & same ID -> MUST stay paused!
-    assert ca.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch + 5).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch + 5).get("terminationBehavior") == "terminate"
     # Same-text new message ("继续" -> "继续") distinguished by host userMessageId/lastUserInputId -> releases!
     p_inp_same_text_new_id = {**p_inp_arm, "lastUserInputId": "msg-2"}
-    assert ca.evaluate_compact_gate(p_inp_same_text_new_id, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
+    assert compact_gate.evaluate_compact_gate(p_inp_same_text_new_id, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
 
     # Same-text new message ("继续" -> "继续") WITHOUT host ID, distinguished by transcript USER_INPUT -> releases!
     tr_inp.write_text(
         json.dumps({"step_index": 65, "type": "PLANNER_RESPONSE", "created_at": iso_at(base_epoch - 260), "input_tokens": 5000, "cache_read_tokens": 250000}) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-2", "agent_name": "inp-worker-2"}], conversation_id=conv_inp, now_epoch=base_epoch + 9)
+    compact_gate._record_compact_gate_completion(state_dir, runs=[{"run_id": "run-inp-2", "agent_name": "inp-worker-2"}], conversation_id=conv_inp, now_epoch=base_epoch + 9)
     p_inp_noid = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation", "lastUserInput": "继续"}
-    assert ca.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 10).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 10).get("terminationBehavior") == "terminate"
     with open(tr_inp, "a", encoding="utf-8") as f:
         f.write(json.dumps({"step_index": 66, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso_at(base_epoch + 15)}) + "\n")
-    assert ca.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 16) == {}
+    assert compact_gate.evaluate_compact_gate(p_inp_noid, state_dir=state_dir, now_epoch=base_epoch + 16) == {}
 
     # 14) Sanitized real-world hook event sequence replay:
     #     子任务完成 -> 定时器唤醒 -> 用户继续 (pause releases once, pending consumes once)
@@ -704,7 +689,7 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         ]) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(
+    compact_gate._record_compact_gate_completion(
         state_dir,
         runs=[{"run_id": "run-replay-1", "agent_name": "replay-worker"}],
         conversation_id=conv_replay,
@@ -723,35 +708,35 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         "workspacePaths": [str(tmp)],
     }
     # Step A: Subagent completion wakeup -> consumes pending ONCE & arms pause latch
-    ev_subagent_done = ca.evaluate_compact_gate(base_hook_payload, state_dir=state_dir, now_epoch=base_epoch)
+    ev_subagent_done = compact_gate.evaluate_compact_gate(base_hook_payload, state_dir=state_dir, now_epoch=base_epoch)
     assert ev_subagent_done.get("terminationBehavior") == "terminate" and "run-replay-1" in ev_subagent_done["injectSteps"][0]["errorMessage"]["userMessage"], ev_subagent_done
-    st_after_a = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    st_after_a = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
     assert st_after_a["pending"] is False and st_after_a["paused_planner_step"] == 80, st_after_a
 
     # Step B: Unrelated timer wakeup (same step, no user action, even if lastUserInput omitted) -> still paused
-    ev_timer = ca.evaluate_compact_gate(
+    ev_timer = compact_gate.evaluate_compact_gate(
         {k: v for k, v in base_hook_payload.items() if k != "lastUserInput"} | {"invocationNum": 1},
         state_dir=state_dir,
         now_epoch=base_epoch + 15,
     )
     assert ev_timer.get("terminationBehavior") == "terminate" and "Still paused" in ev_timer["injectSteps"][0]["errorMessage"]["userMessage"], ev_timer
-    st_after_b = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    st_after_b = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
     assert st_after_b["pending"] is False and st_after_b["paused_planner_step"] == 80, st_after_b
 
     # Step C: User replies "继续" (same text, USER_INPUT written to transcript) -> releases pause ONCE
     with open(tr_replay, "a", encoding="utf-8") as f:
         f.write(json.dumps({"step_index": 82, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": iso_at(base_epoch + 30)}) + "\n")
-    ev_user_continue = ca.evaluate_compact_gate(
+    ev_user_continue = compact_gate.evaluate_compact_gate(
         {**base_hook_payload, "initialNumSteps": 83, "invocationNum": 2},
         state_dir=state_dir,
         now_epoch=base_epoch + 31,
     )
     assert ev_user_continue == {}, ev_user_continue
-    st_after_c = json.loads(ca._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
+    st_after_c = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_replay).read_text(encoding="utf-8"))
     assert st_after_c["pending"] is False and st_after_c["paused_planner_step"] is None, st_after_c
 
     # Step D: Normal follow-up after release stays allowed
-    assert ca.evaluate_compact_gate({**base_hook_payload, "initialNumSteps": 84, "invocationNum": 3}, state_dir=state_dir, now_epoch=base_epoch + 35) == {}
+    assert compact_gate.evaluate_compact_gate({**base_hook_payload, "initialNumSteps": 84, "invocationNum": 3}, state_dir=state_dir, now_epoch=base_epoch + 35) == {}
 
     # 15) Multi-subagent state preservation across _record_compact_gate_inflight & _record_compact_gate_completion:
     #     (a) pause -> another task starts/finishes -> user repeats identical "继续" with new message ID (before transcript flush)
@@ -762,7 +747,7 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         json.dumps({"step_index": 90, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso_at(base_epoch - 260), "input_tokens": 4000, "cache_read_tokens": 256000}) + "\n",
         encoding="utf-8",
     )
-    ca._record_compact_gate_completion(
+    compact_gate._record_compact_gate_completion(
         state_dir,
         runs=[{"run_id": "run-m1", "agent_name": "m1"}],
         conversation_id=conv_multi,
@@ -775,71 +760,71 @@ def test_compact_gate_pre_invocation(ca, tmp: pathlib.Path) -> None:
         "lastUserInput": "继续",
         "lastUserInputId": "msg-10",
     }
-    res_m_arm = ca.evaluate_compact_gate(p_multi_arm, state_dir=state_dir, now_epoch=base_epoch)
+    res_m_arm = compact_gate.evaluate_compact_gate(p_multi_arm, state_dir=state_dir, now_epoch=base_epoch)
     assert res_m_arm.get("terminationBehavior") == "terminate", res_m_arm
 
     # Interleave another task starting (inflight) AND another task finishing (completion) while paused:
-    ca._record_compact_gate_inflight(
+    compact_gate._record_compact_gate_inflight(
         state_dir,
         inflight_key="run:run-m2",
         runs=[{"run_id": "run-m2", "agent_name": "m2"}],
         conversation_id=conv_multi,
         now_epoch=base_epoch + 2,
     )
-    st_m_inflight = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    st_m_inflight = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_inflight["paused_last_user_input_id"] == "msg-10" and st_m_inflight["paused_planner_step"] == 90, st_m_inflight
 
-    ca._record_compact_gate_completion(
+    compact_gate._record_compact_gate_completion(
         state_dir,
         runs=[{"run_id": "run-m3", "agent_name": "m3"}],
         conversation_id=conv_multi,
         now_epoch=base_epoch + 4,
     )
-    st_m_comp = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    st_m_comp = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_comp["paused_last_user_input_id"] == "msg-10" and st_m_comp["paused_planner_step"] == 90, st_m_comp
 
     # User sends identical text "继续" with new message ID BEFORE transcript flushes USER_INPUT -> must release!
     p_multi_user_same_text = {**p_multi_arm, "lastUserInputId": "msg-11"}
-    assert ca.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
-    st_m_rel = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    assert compact_gate.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
+    st_m_rel = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_rel["paused_planner_step"] is None and st_m_rel["user_released_planner_step"] == 90, st_m_rel
 
     # After user release, another task starts (inflight) AND finishes (completion) before model writes next step:
-    ca._record_compact_gate_inflight(
+    compact_gate._record_compact_gate_inflight(
         state_dir,
         inflight_key="run:run-m4",
         runs=[{"run_id": "run-m4", "agent_name": "m4"}],
         conversation_id=conv_multi,
         now_epoch=base_epoch + 8,
     )
-    st_m_rel_inf = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    st_m_rel_inf = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_rel_inf["user_released_planner_step"] == 90, st_m_rel_inf
 
-    ca._record_compact_gate_completion(
+    compact_gate._record_compact_gate_completion(
         state_dir,
         runs=[{"run_id": "run-m2", "agent_name": "m2"}],
         conversation_id=conv_multi,
         now_epoch=base_epoch + 10,
         clear_inflight_key="run:run-m2",
     )
-    st_m_rel_comp = json.loads(ca._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
+    st_m_rel_comp = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_rel_comp["user_released_planner_step"] == 90, st_m_rel_comp
 
     # Another wakeup arrives while transcript still shows old step 90 (above threshold) -> must NOT re-pause!
-    assert ca.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 11) == {}
+    assert compact_gate.evaluate_compact_gate(p_multi_user_same_text, state_dir=state_dir, now_epoch=base_epoch + 11) == {}
 
     print("[PASS] T5: Single-layer PreInvocation compact gate (180s+200k, inflight timeout, paused latch, >512KiB tail & unreadable guard, deferred pending consumption, lastUserInput/ID edges, replay, multi-worker state preservation)")
 
 
-def test_compact_gate_transition(ca) -> None:
+def test_compact_gate_transition() -> None:
     marker = {"pending": True, "completed_epoch": 999, "inflight": {}, "runs": []}
     original = dict(marker)
     transcript = {
-        **ca._empty_compact_gate_transcript(),
+        **compact_gate._empty_compact_gate_transcript(),
         "status": "planner_found", "found": True,
         "planner_step": 5, "planner_epoch": 700, "context_tokens": 200000,
     }
-    next_marker, response, mutated, reason = ca._decide_compact_gate_transition(
+    next_marker, response, mutated, reason = compact_gate._decide_compact_gate_transition(
         marker, {"lastUserInputId": "old"}, transcript, 1000, 180, 200000
     )
     assert mutated and reason == "threshold_exceeded"
@@ -847,13 +832,13 @@ def test_compact_gate_transition(ca) -> None:
     assert next_marker["paused_planner_step"] == 5 and not next_marker["pending"]
     assert marker == original
 
-    unchanged, response, mutated, reason = ca._decide_compact_gate_transition(
-        next_marker, {}, ca._empty_compact_gate_transcript(), 1001, 180, 200000
+    unchanged, response, mutated, reason = compact_gate._decide_compact_gate_transition(
+        next_marker, {}, compact_gate._empty_compact_gate_transcript(), 1001, 180, 200000
     )
     assert unchanged == next_marker and not mutated and reason == "paused_latch"
     assert response["terminationBehavior"] == "terminate"
 
-    released, response, mutated, reason = ca._decide_compact_gate_transition(
+    released, response, mutated, reason = compact_gate._decide_compact_gate_transition(
         next_marker, {"lastUserInputId": "new"}, transcript, 1002, 180, 200000
     )
     assert mutated and response == {} and reason == "observed_user_action"
@@ -861,7 +846,7 @@ def test_compact_gate_transition(ca) -> None:
     assert next_marker["paused_planner_step"] == 5
 
 
-def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
+def test_compact_gate_isolation_and_diagnostics(tmp: pathlib.Path) -> None:
     state_dir = tmp / "isolated-gate-state"
     log = state_dir / "hook_state" / "compact_gate_diag.jsonl"
     test_env = {
@@ -872,7 +857,7 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
     }
 
     def evaluate(payload):
-        return ca.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=1000)
+        return compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=1000)
 
     def entries():
         return [json.loads(line) for line in log.read_text(encoding="ascii").splitlines()]
@@ -885,7 +870,7 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
                 "type": "PLANNER_RESPONSE", "step_index": 5,
                 "created_at": "1970-01-01T00:11:40Z", "input_tokens": 200000,
             }) + "\n", encoding="utf-8")
-            ca._record_compact_gate_completion(
+            compact_gate._record_compact_gate_completion(
                 state_dir, runs=[], conversation_id=conv_id, now_epoch=999
             )
             payloads.append({
@@ -895,7 +880,7 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
         payload_a, payload_b = payloads
         entered_scan = threading.Event()
         release_scan = threading.Event()
-        inspect = ca._inspect_transcript_for_compact_gate
+        inspect = compact_gate._inspect_transcript_for_compact_gate
 
         def inspect_with_block(path):
             if path == pathlib.Path(payload_a["transcriptPath"]):
@@ -904,7 +889,7 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
                     raise TimeoutError("test scan was not released")
             return inspect(path)
 
-        with mock.patch.object(ca, "_inspect_transcript_for_compact_gate", inspect_with_block):
+        with mock.patch.object(compact_gate, "_inspect_transcript_for_compact_gate", inspect_with_block):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 future_a = pool.submit(evaluate, payload_a)
                 try:
@@ -922,11 +907,11 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
         assert evaluate(payload_b)["terminationBehavior"] == "terminate"
         assert entries()[-1]["outcome"] == "still_paused"
 
-        with ca._hook_state_lock(state_dir, payload_a["conversationId"]):
+        with compact_gate._hook_state_lock(state_dir, payload_a["conversationId"]):
             assert evaluate(payload_a) == {}
         assert entries()[-1]["reason"] == "lock_busy"
 
-        marker_path = ca._compact_gate_marker_path(state_dir, payload_a["conversationId"])
+        marker_path = compact_gate._compact_gate_marker_path(state_dir, payload_a["conversationId"])
         marker_path.write_text("{ private-marker-text", encoding="utf-8")
         assert evaluate(payload_a) == {}
         assert entries()[-1]["reason"] == "corrupt_marker"
@@ -936,14 +921,14 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
         for sensitive in ("private-user-text", "private-marker-text", "private-path", "transcriptPath"):
             assert sensitive not in raw_log
 
-        ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+        storage.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
         transcript = pathlib.Path(payload_a["transcriptPath"])
         transcript.write_text('{"type":"USER_INPUT","text":"private-transcript-text"}\n', encoding="utf-8")
         assert evaluate(payload_a) == {}
         assert log.read_text(encoding="ascii") == raw_log
 
         with mock.patch.dict(os.environ, {"CODEX_SUBAGENT_COMPACT_GATE_DEBUG": "true"}):
-            ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+            storage.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
             assert evaluate(payload_a) == {}
         allowed = entries()[-1]
         assert allowed["outcome"] == "allow" and allowed["reason"] == "observed_user_action"
@@ -952,10 +937,10 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
         assert "private-transcript-text" not in log.read_text(encoding="ascii")
         assert set(allowed) == {"ts", "conv_key", "outcome", "reason", "elapsed_ms", "scanned_bytes", "tr_status"}
 
-        ca.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
-        with mock.patch.object(ca, "_inspect_transcript_for_compact_gate",
+        storage.atomic_write_json(marker_path, {"pending": True, "completed_epoch": 999})
+        with mock.patch.object(compact_gate, "_inspect_transcript_for_compact_gate",
                                side_effect=RuntimeError("private-exception-message")):
-            rc, out = run_cli(ca, ["--state-dir", str(state_dir), "hook", "pre-invocation"],
+            rc, out = run_cli(["--state-dir", str(state_dir), "hook", "pre-invocation"],
                               stdin_text=json.dumps(payload_a))
         assert rc == 0 and json.loads(out) == {}
         assert entries()[-1]["reason"] == "unhandled_error"
@@ -963,10 +948,10 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
         assert "private-exception-message" not in log.read_text(encoding="ascii")
 
         # Exercise repeated trimming with the same code path and a smaller byte budget.
-        with mock.patch.object(ca, "_COMPACT_GATE_DIAG_MAX_BYTES", 512):
+        with mock.patch.object(compact_gate, "_COMPACT_GATE_DIAG_MAX_BYTES", 512):
             for index in range(8):
                 conv_id = f"rotation-{index}"
-                ca._compact_gate_marker_path(state_dir, conv_id).write_text("{", encoding="utf-8")
+                compact_gate._compact_gate_marker_path(state_dir, conv_id).write_text("{", encoding="utf-8")
                 assert evaluate({**payload_a, "conversationId": conv_id}) == {}
                 assert log.stat().st_size <= 512
                 assert entries()[-1]["reason"] == "corrupt_marker"
@@ -975,7 +960,7 @@ def test_compact_gate_isolation_and_diagnostics(ca, tmp: pathlib.Path) -> None:
     print("[PASS] T5 additional: pure transition, cross-conversation locking, fail-open diagnostics and log cap")
 
 
-def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
+def test_adopt_external_thread(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_adopt"
     codex_home = tmp / "codex_home"
     sess_dir = codex_home / "sessions" / "2026" / "12" / "01"
@@ -1016,10 +1001,10 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
     )
 
     # 1) Thread reference parser accepts codex://threads/<uuid> and bare UUID; rejects bad refs
-    assert ca._parse_external_thread_ref(f"codex://threads/{tid_active.upper()}/") == tid_active
-    assert ca._parse_external_thread_ref(tid_active) == tid_active
+    assert threads._parse_external_thread_ref(f"codex://threads/{tid_active.upper()}/") == tid_active
+    assert threads._parse_external_thread_ref(tid_active) == tid_active
     try:
-        ca._parse_external_thread_ref("not-a-uuid")
+        threads._parse_external_thread_ref("not-a-uuid")
         raise AssertionError("expected ValueError for invalid thread ref")
     except ValueError:
         pass
@@ -1027,22 +1012,21 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
     with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
         # 2) Validation guardrails: missing thread, archived thread, fork without prompt, resume with worktree
         rc_miss, out_miss = run_cli(
-            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_missing, "--name", "ext-miss", "--prompt", "hi"]
+            ["--state-dir", str(state_dir), "adopt", "--thread", tid_missing, "--name", "ext-miss", "--prompt", "hi"]
         )
         assert rc_miss == 2 and json.loads(out_miss)["error"] == "external_thread_not_found", out_miss
 
         rc_arch, out_arch = run_cli(
-            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_archived, "--name", "ext-arch", "--prompt", "hi"]
+            ["--state-dir", str(state_dir), "adopt", "--thread", tid_archived, "--name", "ext-arch", "--prompt", "hi"]
         )
         assert rc_arch == 2 and json.loads(out_arch)["error"] == "external_thread_archived", out_arch
 
         rc_np, out_np = run_cli(
-            ca, ["--state-dir", str(state_dir), "adopt", "--thread", tid_active, "--name", "ext-np", "--mode", "fork"]
+            ["--state-dir", str(state_dir), "adopt", "--thread", tid_active, "--name", "ext-np", "--mode", "fork"]
         )
         assert rc_np == 2 and json.loads(out_np)["error"] == "adopt_fork_requires_prompt", out_np
 
         rc_rwt, out_rwt = run_cli(
-            ca,
             [
                 "--state-dir",
                 str(state_dir),
@@ -1083,7 +1067,7 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                 if mutate_file:
                     (pathlib.Path(exec_cwd) / mutate_file).write_text("x = 2\n", encoding="utf-8")
                 run_record["state"] = "completed"
-                run_record["finished_at"] = ca.now_iso()
+                run_record["finished_at"] = storage.now_iso()
                 run_record["exit_code"] = 0
                 run_record["session_id"] = ret_sid
                 run_record["report_exists"] = True
@@ -1096,15 +1080,15 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                     "open_questions": [],
                     "next_recommended_actions": [],
                 }
-                with ca.state_lock(state_dir):
-                    ca.atomic_write_json(run_path, run_record)
-                    ca.reconcile_state_locked(state_dir)
+                with storage.state_lock(state_dir):
+                    storage.atomic_write_json(run_path, run_record)
+                    registry.reconcile_state_locked(state_dir)
                 return run_record
 
             return _turn
 
         archive_calls: list[list[str]] = []
-        real_popen = ca.subprocess.Popen
+        real_popen = subprocess.Popen
 
         class FakeArchiveProc:
             pid = os.getpid()
@@ -1125,14 +1109,13 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                 return FakeArchiveProc()
             return real_popen(cmd, *a, **kw)
 
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn(fake_fork_sid, "app.py")), \
-             mock.patch.object(ca, "_is_codex_session_already_archived", return_value=False), \
-             mock.patch.object(ca.subprocess, "Popen", side_effect=fake_close_popen), \
-             mock.patch.object(ca, "_resume_suspended_process", return_value=True), \
-             mock.patch.object(ca.WindowsKillOnCloseJob, "assign", return_value=True):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(execution, "execute_codex_turn", side_effect=_make_capturing_turn(fake_fork_sid, "app.py")), \
+             mock.patch.object(codex, "_is_codex_session_already_archived", return_value=False), \
+             mock.patch.object(subprocess, "Popen", side_effect=fake_close_popen), \
+             mock.patch.object(processes, "_resume_suspended_process", return_value=True), \
+             mock.patch.object(processes.WindowsKillOnCloseJob, "assign", return_value=True):
             rc_f, out_f = run_cli(
-                ca,
                 [
                     "--state-dir",
                     str(state_dir),
@@ -1160,7 +1143,6 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
 
         # 4) In-place mode=resume WITHOUT prompt -> 0-turn registration, then `send`, duplicate guard, & protected `close`
         rc_reg, out_reg = run_cli(
-            ca,
             [
                 "--state-dir",
                 str(state_dir),
@@ -1179,7 +1161,6 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
 
         # Duplicate active in-place attach to the same thread is refused (exit 3)
         rc_dup, out_dup = run_cli(
-            ca,
             [
                 "--state-dir",
                 str(state_dir),
@@ -1195,10 +1176,9 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         assert rc_dup == 3 and json.loads(out_dup)["error"] == "external_thread_already_attached", out_dup
 
         # `send` works immediately on the registered alias via `codex exec resume <tid_active>`
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn(tid_active)):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(execution, "execute_codex_turn", side_effect=_make_capturing_turn(tid_active)):
             rc_s, out_s = run_cli(
-                ca,
                 ["--state-dir", str(state_dir), "send", "ext-desktop", "--prompt", "follow up"],
             )
         assert rc_s == 0, out_s
@@ -1208,10 +1188,9 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
 
         # `close --archive-codex` archives the alias in registry WITHOUT archiving the external Desktop thread!
         archive_calls.clear()
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-             mock.patch.object(ca.subprocess, "Popen", side_effect=fake_close_popen):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(subprocess, "Popen", side_effect=fake_close_popen):
             rc_cl, out_cl = run_cli(
-                ca,
                 ["--state-dir", str(state_dir), "close", "ext-desktop", "--archive-codex"],
             )
         assert rc_cl == 0, out_cl
@@ -1221,10 +1200,9 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         assert archive_calls == [], archive_calls
 
         # 5) `fork --from-thread <uri> --new-name ...` works without a managed source alias
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-             mock.patch.object(ca, "execute_codex_turn", side_effect=_make_capturing_turn("01a230a6-8888-76d0-81ac-8cd8f108eeee")):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(execution, "execute_codex_turn", side_effect=_make_capturing_turn("01a230a6-8888-76d0-81ac-8cd8f108eeee")):
             rc_ft, out_ft = run_cli(
-                ca,
                 [
                     "--state-dir",
                     str(state_dir),
@@ -1242,12 +1220,12 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         assert jft["source_session_id"] == tid_active and jft["session_id_distinct"] is True, jft
 
         # 6) Batch command builder supports action='adopt' and fork with 'from_thread'
-        cmd_ba, p_ba, lbl_ba = ca._build_batch_child_cmd(
+        cmd_ba, p_ba, lbl_ba = batch._build_batch_child_cmd(
             {"action": "adopt", "thread": f"codex://threads/{tid_active}", "name": "b-adopt", "mode": "fork", "prompt": "do it"},
             state_dir_override=str(state_dir),
         )
         assert lbl_ba == "b-adopt" and "adopt" in cmd_ba and "--thread" in cmd_ba and p_ba == "do it", cmd_ba
-        cmd_bf, p_bf, lbl_bf = ca._build_batch_child_cmd(
+        cmd_bf, p_bf, lbl_bf = batch._build_batch_child_cmd(
             {"action": "fork", "from_thread": tid_active, "new_name": "b-fork", "prompt": "fork it"},
             state_dir_override=str(state_dir),
         )
@@ -1261,10 +1239,9 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
             captured_exec_cwds.append(pathlib.Path(kw["exec_cwd"]).resolve())
             return _make_capturing_turn("01a230a6-7777-76d0-81ac-8cd8f108dddd", "wt_only.txt")(**kw)
 
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
-             mock.patch.object(ca, "execute_codex_turn", side_effect=_capturing_wt_turn):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")), \
+             mock.patch.object(execution, "execute_codex_turn", side_effect=_capturing_wt_turn):
             rc_wtd, out_wtd = run_cli(
-                ca,
                 [
                     "--state-dir",
                     str(state_dir),
@@ -1291,10 +1268,10 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         assert not (repo / "wt_only.txt").exists()
 
         # Clean up managed worktree created by test
-        run_cli(ca, ["--state-dir", str(state_dir), "close", "ext-wt-dir-only", "--remove-worktree", "--force-remove-worktree"])
+        run_cli(["--state-dir", str(state_dir), "close", "ext-wt-dir-only", "--remove-worktree", "--force-remove-worktree"])
 
         # Same rule in batch: passing worktree_dir without worktree=True emits both --worktree and --worktree-dir
-        cmd_bwt, _, _ = ca._build_batch_child_cmd(
+        cmd_bwt, _, _ = batch._build_batch_child_cmd(
             {
                 "action": "adopt",
                 "thread": tid_active,
@@ -1309,7 +1286,6 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
 
         # And resume + worktree_dir alone (without --worktree) is rejected
         rc_rwd, out_rwd = run_cli(
-            ca,
             [
                 "--state-dir",
                 str(state_dir),
@@ -1329,8 +1305,8 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         # 8) P2 regression: busy managed parent blocks all 3 fork entry points identically (alias, fork --from-thread, adopt --mode fork)
         busy_state_dir = tmp / "state_busy_parent"
         busy_run_id = "20261201-busy-parent-001"
-        _, live_ctime = ca.get_process_identity(os.getpid())
-        with ca.state_lock(busy_state_dir):
+        _, live_ctime = processes.get_process_identity(os.getpid())
+        with storage.state_lock(busy_state_dir):
             busy_run = {
                 "run_id": busy_run_id,
                 "kind": "spawn",
@@ -1339,7 +1315,7 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                 "role": "worker",
                 "turn": 1,
                 "state": "running",
-                "started_at": ca.now_iso(),
+                "started_at": storage.now_iso(),
                 "finished_at": None,
                 "controller_pid": os.getpid(),
                 "controller_ctime": live_ctime,
@@ -1353,20 +1329,17 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                 "session_id": tid_active,
                 "paths": {},
             }
-            ca.atomic_write_json(busy_state_dir / "runs" / f"{busy_run_id}.json", busy_run)
-            ca.reconcile_state_locked(busy_state_dir)
+            storage.atomic_write_json(busy_state_dir / "runs" / f"{busy_run_id}.json", busy_run)
+            registry.reconcile_state_locked(busy_state_dir)
 
-        with mock.patch.object(ca, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
+        with mock.patch.object(codex, "resolve_codex_binary", return_value=pathlib.Path("codex.exe")):
             rc_b1, out_b1 = run_cli(
-                ca,
                 ["--state-dir", str(busy_state_dir), "fork", "busy-parent", "--new-name", "child-alias", "--prompt", "go"],
             )
             rc_b2, out_b2 = run_cli(
-                ca,
                 ["--state-dir", str(busy_state_dir), "fork", "--from-thread", tid_active, "--new-name", "child-from-thread", "--prompt", "go"],
             )
             rc_b3, out_b3 = run_cli(
-                ca,
                 ["--state-dir", str(busy_state_dir), "adopt", "--thread", f"codex://threads/{tid_active}", "--name", "child-adopt-fork", "--mode", "fork", "--prompt", "go"],
             )
         jb1, jb2, jb3 = json.loads(out_b1), json.loads(out_b2), json.loads(out_b3)
@@ -1382,7 +1355,7 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
         valid_prompt_file.write_text("run unit tests\n", encoding="utf-8")
 
         # Positive control: readable non-empty prompt_file snapshots text into --prompt - (no TOCTOU re-read)
-        cmd_pf_ok, p_pf_ok, lbl_pf_ok = ca._build_batch_child_cmd(
+        cmd_pf_ok, p_pf_ok, lbl_pf_ok = batch._build_batch_child_cmd(
             {
                 "action": "adopt",
                 "thread": tid_active,
@@ -1487,9 +1460,8 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                     ]
                 }
             )
-            with mock.patch.object(ca, "_run_batch_job", side_effect=_should_not_launch):
+            with mock.patch.object(batch, "_run_batch_job", side_effect=_should_not_launch):
                 rc_bad, out_bad = run_cli(
-                    ca,
                     ["--state-dir", str(state_dir), "batch", "--spec", "-"],
                     stdin_text=spec,
                 )
@@ -1528,9 +1500,8 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
                 ]
             }
         )
-        with mock.patch.object(ca.subprocess, "run", side_effect=_fake_toctou_run):
+        with mock.patch.object(subprocess, "run", side_effect=_fake_toctou_run):
             rc_tct, out_tct = run_cli(
-                ca,
                 ["--state-dir", str(state_dir), "batch", "--spec", "-", "--max-parallel", "1"],
                 stdin_text=spec_toctou,
             )
@@ -1545,7 +1516,7 @@ def test_adopt_external_thread(ca, tmp: pathlib.Path) -> None:
 
 
 
-def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
+def test_hardening_batch_budget_and_gc(tmp: pathlib.Path) -> None:
     root = tmp / "t7"
     state_dir = root / "state"
     repo = root / "repo"
@@ -1554,10 +1525,10 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     # 1) POSIX state_lock enforces mutual exclusion across separate file descriptors
     if os.name != "nt":
         state_dir.mkdir(parents=True, exist_ok=True)
-        with ca.state_lock(state_dir, timeout_s=1.0):
+        with storage.state_lock(state_dir, timeout_s=1.0):
             raised = False
             try:
-                with ca.state_lock(state_dir, timeout_s=0.12):
+                with storage.state_lock(state_dir, timeout_s=0.12):
                     pass
             except TimeoutError:
                 raised = True
@@ -1582,13 +1553,13 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     native_path_cls = pathlib.PosixPath if os.name != "nt" else pathlib.WindowsPath
     with (
         mock.patch.dict(os.environ, {}, clear=False),
-        mock.patch.object(ca, "Path", native_path_cls),
-        mock.patch.object(ca.os, "name", "nt"),
-        mock.patch.object(ca.shutil, "which", side_effect=_fake_which),
-        mock.patch.object(ca.subprocess, "run", side_effect=_fake_ps_run),
+        mock.patch.object(codex, "Path", native_path_cls),
+        mock.patch.object(os, "name", "nt"),
+        mock.patch.object(shutil, "which", side_effect=_fake_which),
+        mock.patch.object(subprocess, "run", side_effect=_fake_ps_run),
     ):
         os.environ.pop("CODEX_BIN", None)
-        resolved = ca.resolve_codex_binary(root / "win_state")
+        resolved = codex.resolve_codex_binary(root / "win_state")
     assert resolved == fake_codex, resolved
     assert len(seen_ps_cmds) == 1 and seen_ps_cmds[0][0].endswith("powershell.exe"), seen_ps_cmds
 
@@ -1618,12 +1589,12 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
             grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
             # Allow grandchild to register SIG_IGN before terminating the group
             time.sleep(0.15)
-            assert ca.terminate_process_tree(leader.pid, None, owned_group=True) is True
+            assert processes.terminate_process_tree(leader.pid, None, owned_group=True) is True
             leader.wait(timeout=5)
-            assert ca.is_process_confirmed_dead(grandchild_pid), (
+            assert processes.is_process_confirmed_dead(grandchild_pid), (
                 f"SIGTERM-ignoring grandchild pid {grandchild_pid} survived terminate_process_tree"
             )
-            assert ca._is_posix_process_group_dead(leader.pid)
+            assert processes._is_posix_process_group_dead(leader.pid)
         finally:
             with contextlib.suppress(Exception):
                 leader.kill()
@@ -1631,7 +1602,7 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
 
         # A dead controller drops the release pipe; the unregistered executable must never run.
         gated_marker = root / "unregistered_turn_started"
-        gated, gate_fd = ca._start_gated_posix_turn(
+        gated, gate_fd = execution._start_gated_posix_turn(
             [sys.executable, "-c", f"from pathlib import Path; Path({str(gated_marker)!r}).touch()"], {},
         )
         os.close(gate_fd)
@@ -1651,16 +1622,16 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
                 "run_id": "group-test", "state": "termination_failed", "kind": "spawn",
                 "agent_name": "group-test", "child_pid": departed.pid, "child_group_token": survivor_token,
             }
-            ca.atomic_write_json(group_run_path, group_run)
-            ca.reconcile_state_locked(group_state)
-            assert ca.read_json_safe(group_run_path)["state"] == "termination_failed"
-            assert ca._inspect_run_children({"child_pid": departed.pid})[0] == "dead"
-            assert not ca.terminate_process_tree(departed.pid, group_token="different-run")
-            assert not ca._is_posix_process_group_dead(departed.pid)
+            storage.atomic_write_json(group_run_path, group_run)
+            registry.reconcile_state_locked(group_state)
+            assert storage.read_json_safe(group_run_path)["state"] == "termination_failed"
+            assert registry._inspect_run_children({"child_pid": departed.pid})[0] == "dead"
+            assert not processes.terminate_process_tree(departed.pid, group_token="different-run")
+            assert not processes._is_posix_process_group_dead(departed.pid)
         finally:
             # This process group is owned by the test, even on hosts without Linux /proc.
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(departed.pid, ca.signal.SIGKILL)
+                os.killpg(departed.pid, signal.SIGKILL)
 
     # A controller that exits on terminate() gives no proof of worker cleanup.
     interrupted = mock.Mock(pid=1234)
@@ -1669,9 +1640,9 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         interrupted.communicate.side_effect = [
             subprocess.TimeoutExpired(["fake"], 1), ("RUN_ID=unverified\n", "")
         ]
-        with mock.patch.object(ca.subprocess, "Popen", return_value=interrupted), \
-             mock.patch.object(ca, "read_json_safe", return_value=journal):
-            stopped = ca._run_batch_job(
+        with mock.patch.object(subprocess, "Popen", return_value=interrupted), \
+             mock.patch.object(batch, "read_json_safe", return_value=journal):
+            stopped = batch._run_batch_job(
                 0, {}, state_dir_override=str(state_dir), prepared=(["fake"], None, "demo"),
                 deadline_monotonic=time.monotonic() + 1,
             )
@@ -1683,9 +1654,9 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     hidden = mock.MagicMock(name="proc_entry")
     hidden.name = "42"
     hidden.__truediv__.return_value = hidden_stat
-    with mock.patch.object(ca.os, "killpg", create=True), mock.patch.object(ca, "Path") as proc_root:
+    with mock.patch.object(os, "killpg", create=True), mock.patch.object(processes, "Path") as proc_root:
         proc_root.return_value.iterdir.return_value = [hidden]
-        assert ca._posix_group_state(42) == ("unknown", False)
+        assert processes._posix_group_state(42) == ("unknown", False)
 
     # 4) batch --diff-budget-chars splits evenly across auto with_diff jobs, preserving explicit overrides
     captured_cmds: list[list[str]] = []
@@ -1713,9 +1684,8 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
             ]
         }
     )
-    with mock.patch.object(ca.subprocess, "run", side_effect=_fake_budget_run):
+    with mock.patch.object(subprocess, "run", side_effect=_fake_budget_run):
         rc_b, out_b = run_cli(
-            ca,
             ["--state-dir", str(state_dir), "batch", "--spec", "-", "--diff-budget-chars", "5000"],
             stdin_text=spec_budget,
         )
@@ -1767,7 +1737,6 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
             fake_codex_bin.chmod(0o755)
             with mock.patch.dict(os.environ, {"CODEX_BIN": str(fake_codex_bin)}, clear=False):
                 rc_to, out_to = run_cli(
-                    ca,
                     ["--state-dir", str(real_to_state), "batch", "--spec", "-", "--timeout", "3"],
                     stdin_text=spec_real_to,
                 )
@@ -1779,7 +1748,7 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         assert job_res.get("run_id"), job_res
         assert worker_pid_file.is_file(), "managed worker never started before the timeout"
         gc_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
-        assert ca.is_process_confirmed_dead(gc_pid), f"managed descendant {gc_pid} survived batch --timeout"
+        assert processes.is_process_confirmed_dead(gc_pid), f"managed descendant {gc_pid} survived batch --timeout"
         assert not late_marker.exists(), "managed Codex child wrote to workspace after batch --timeout returned 124!"
 
     # 6) [P2] gc --older-than-days rejects non-finite (nan/inf/-inf) and negative values BEFORE reading state
@@ -1787,7 +1756,7 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
     nan_runs = nan_state / "runs"
     nan_runs.mkdir(parents=True, exist_ok=True)
     old_iso = "2026-01-01T00:00:00+00:00"
-    recent_iso = ca.now_iso()
+    recent_iso = storage.now_iso()
     for rid, ts in (("run-old-rev", old_iso), ("run-fresh-rev", recent_iso)):
         (nan_runs / f"{rid}.json").write_text(
             json.dumps(
@@ -1804,7 +1773,6 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         )
     for bad_days in ("nan", "inf", "-inf", "-1"):
         rc_bad, out_bad = run_cli(
-            ca,
             ["--state-dir", str(nan_state), "gc", f"--older-than-days={bad_days}"],
         )
         jbad = json.loads(out_bad)
@@ -1853,7 +1821,6 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
 
     before_ro = _snapshot_tree(ro_state)
     rc_ro, out_ro = run_cli(
-        ca,
         ["--state-dir", str(ro_state), "gc", "--older-than-days", "14", "--include-logs", "--dry-run"],
     )
     jro = json.loads(out_ro)
@@ -1937,7 +1904,7 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         )
 
     # Simulate partial failure while moving turn-001.stderr.log; run journal must stay for retry!
-    orig_move = ca._gc_move
+    orig_move = gc._gc_move
     fail_once = {"triggered": False}
 
     def _flaky_move(src_p, dst_p, root_p):
@@ -1946,9 +1913,8 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
             raise OSError("simulated locked log file")
         return orig_move(src_p, dst_p, root_p)
 
-    with mock.patch.object(ca, "_gc_move", side_effect=_flaky_move):
+    with mock.patch.object(gc, "_gc_move", side_effect=_flaky_move):
         rc_part, out_part = run_cli(
-            ca,
             ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs"],
         )
     jpart = json.loads(out_part)
@@ -1962,7 +1928,6 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
 
     # Retry succeeds and finishes archiving the remaining log + run journal
     rc_retry, out_retry = run_cli(
-        ca,
         ["--state-dir", str(gc_state), "gc", "--older-than-days", "14", "--include-logs"],
     )
     jretry = json.loads(out_retry)
@@ -1998,23 +1963,23 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         "finished_at": old_iso,
     }), encoding="utf-8")
     old_journal.write_text('{"run_id":"prior-record"}', encoding="utf-8")
-    rc_conflict, result = run_cli(ca, ["--state-dir", str(gc_state), "gc", "--include-logs"])
+    rc_conflict, result = run_cli(["--state-dir", str(gc_state), "gc", "--include-logs"])
     assert rc_conflict == 1 and "archive_journal_conflict" in result
     assert leftover.is_file() and live_journal.is_file()
     assert json.loads(old_journal.read_text())["run_id"] == "prior-record"
     old_journal.unlink()
-    rc_journal_only, result = run_cli(ca, ["--state-dir", str(gc_state), "gc"])
+    rc_journal_only, result = run_cli(["--state-dir", str(gc_state), "gc"])
     assert rc_journal_only == 0 and "run-backfill" in json.loads(result)["archived_runs"]
     assert old_journal.is_file() and leftover.is_file()
     dst = logs_dir / "_archive" / "archive" / leftover.name
     dst.parent.mkdir()
     dst.write_text("existing", encoding="utf-8")
     gc_args = ["--state-dir", str(gc_state), "gc", "--include-logs"]
-    rc_collision, result = run_cli(ca, gc_args)
+    rc_collision, result = run_cli(gc_args)
     assert rc_collision == 1 and json.loads(result)["failed_runs"][0]["run_id"] == "run-backfill"
     assert dst.read_text() == "existing" and leftover.read_text() == "current"
     dst.unlink()
-    rc_backfill, result = run_cli(ca, gc_args)
+    rc_backfill, result = run_cli(gc_args)
     assert rc_backfill == 0 and json.loads(result)["archived_runs"] == []
     assert dst.read_text() == "current" and old_layout.read_text() == "historical"
     assert old_journal.is_file() and not leftover.exists()
@@ -2072,9 +2037,8 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         ([first_timeout, (full, "initial stderr\nfinal stderr\n")], {"ok": True}, "initial stderr\nfinal stderr"),
         ([first_timeout, second_timeout, final_timeout], {"ok": True}, "initial stderr"),
     ):
-        with mock.patch.object(ca.subprocess, "Popen", return_value=_FakePartialTimeoutProc(replies)):
+        with mock.patch.object(subprocess, "Popen", return_value=_FakePartialTimeoutProc(replies)):
             rc_po, out_po = run_cli(
-                ca,
                 ["--state-dir", str(part_state), "batch", "--spec", "-", "--timeout", "1"],
                 stdin_text=spec_partial,
             )
@@ -2132,11 +2096,10 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
         )
         for state_spelling in (sym_state, sym_state_real):
             rc_preview, preview = run_cli(
-                ca, ["--state-dir", str(state_spelling), "gc", "--include-logs", "--dry-run"],
+                ["--state-dir", str(state_spelling), "gc", "--include-logs", "--dry-run"],
             )
             assert rc_preview == 0 and json.loads(preview)["archived_logs"] == ["sym-agent/turn-001.events.jsonl"]
         rc_sym, out_sym = run_cli(
-            ca,
             ["--state-dir", str(sym_state_real), "gc", "--older-than-days", "14", "--include-logs"],
         )
         jsym = json.loads(out_sym)
@@ -2152,25 +2115,52 @@ def test_hardening_batch_budget_and_gc(ca, tmp: pathlib.Path) -> None:
             state.mkdir()
             (state / linked_name).symlink_to(sym_state_real / linked_name, target_is_directory=True)
             for extra in (["--dry-run"], []):
-                rc, output = run_cli(ca, ["--state-dir", str(state), "gc", "--include-logs", *extra])
+                rc, output = run_cli(["--state-dir", str(state), "gc", "--include-logs", *extra])
                 assert rc == 1 and json.loads(output)["error"] == "linked_gc_directory", output
 
     print("[PASS] T7: Cross-platform state_lock, PowerShell fallback, POSIX pgid+SIGTERM-ignoring cleanup, real batch --timeout, and read-only/retryable gc archival")
 
 
+def test_script_batch_entrypoint(tmp: pathlib.Path) -> None:
+    """Run the public script and its batch child from outside the plugin checkout."""
+    thread_id = "01a20000-0000-7000-8000-000000000042"
+    job = {
+        "action": "adopt",
+        "name": "entrypoint-test",
+        "mode": "resume",
+        "thread": thread_id,
+        "cwd": str(tmp),
+        "skip_rollout_check": True,
+    }
+    cp = subprocess.run(
+        [sys.executable, str(CA_PATH), "--state-dir", str(tmp / "entrypoint-state"), "batch", "--spec", "-"],
+        cwd=tmp,
+        env={**os.environ, "CODEX_HOME": str(tmp / "entrypoint-home"), "PYTHONPATH": ""},
+        input=json.dumps({"jobs": [job]}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert cp.returncode == 0, (cp.stdout, cp.stderr)
+    result = json.loads(cp.stdout)["results"][0]["result"]
+    assert result["registered_only"] and result["session_id"] == thread_id, result
+    print("[PASS] Script entrypoint and batch child run outside the checkout")
+
+
 def main() -> int:
-    ca = load_ca()
     with tempfile.TemporaryDirectory(prefix="codex_subagent_tests_") as td:
         tmp = pathlib.Path(td)
-        test_oneshot_guardrails(ca, tmp)
-        test_oneshot_and_with_diff(ca, tmp)
-        test_git_update_module(ca, tmp)
-        test_batch_unified_return(ca, tmp)
-        test_compact_gate_pre_invocation(ca, tmp)
-        test_compact_gate_transition(ca)
-        test_compact_gate_isolation_and_diagnostics(ca, tmp)
-        test_adopt_external_thread(ca, tmp)
-        test_hardening_batch_budget_and_gc(ca, tmp)
+        test_oneshot_guardrails(tmp)
+        test_oneshot_and_with_diff(tmp)
+        test_git_update_module(tmp)
+        test_batch_unified_return(tmp)
+        test_compact_gate_pre_invocation(tmp)
+        test_compact_gate_transition()
+        test_compact_gate_isolation_and_diagnostics(tmp)
+        test_adopt_external_thread(tmp)
+        test_hardening_batch_budget_and_gc(tmp)
+        test_script_batch_entrypoint(tmp)
     print("\nALL TESTS PASSED.")
     return 0
 
