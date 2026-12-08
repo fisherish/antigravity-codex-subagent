@@ -476,6 +476,11 @@ def test_batch_unified_return(tmp: pathlib.Path) -> None:
     print("[PASS] T4: Multi-subagent unified batch (validation, parallel barrier, single marker, partial failure)")
 
 
+@mock.patch.dict(os.environ, {
+    "CODEX_SUBAGENT_COMPACT_GATE": "on",
+    "CODEX_SUBAGENT_COMPACT_GATE_SECONDS": "180",
+    "CODEX_SUBAGENT_COMPACT_GATE_TOKENS": "200000",
+})
 def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
     state_dir = tmp / "state_gate"
     tr = tmp / "transcript.jsonl"
@@ -598,26 +603,31 @@ def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
     res_big_1 = compact_gate.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch)
     assert res_big_1.get("terminationBehavior") == "terminate", res_big_1
 
+    # Use a separate latch for the two missing/unreadable-path checks below.
+    conv_unreadable = "conv-gate-unreadable"
+    compact_gate._record_compact_gate_completion(state_dir, runs=[], conversation_id=conv_unreadable, now_epoch=base_epoch - 1)
+    assert compact_gate.evaluate_compact_gate({**p_big, "conversationId": conv_unreadable}, state_dir=state_dir, now_epoch=base_epoch)["terminationBehavior"] == "terminate"
+
     # Append >600 KiB of GENERIC tool output lines pushing step 40 well past the 512 KiB tail window
     with open(tr_big, "a", encoding="utf-8") as f:
         big_chunk = "X" * 100000
         for idx in range(7):
             f.write(json.dumps({"step_index": 41 + idx, "type": "GENERIC", "source": "MODEL", "content": big_chunk}) + "\n")
-    res_big_2 = compact_gate.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch + 5)
+    res_big_2 = compact_gate.evaluate_compact_gate(p_big, state_dir=state_dir, now_epoch=base_epoch + 6)
     assert res_big_2.get("terminationBehavior") == "terminate" and "Still paused" in res_big_2["injectSteps"][0]["errorMessage"]["userMessage"], res_big_2
 
     # Temporarily unreadable / missing transcriptPath (insufficient_evidence) also keeps pause active!
-    p_big_missing_path = {"conversationId": conv_big, "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
+    p_big_missing_path = {"conversationId": conv_unreadable, "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
     res_big_missing = compact_gate.evaluate_compact_gate(p_big_missing_path, state_dir=state_dir, now_epoch=base_epoch + 10)
     assert res_big_missing.get("terminationBehavior") == "terminate" and "Still paused" in res_big_missing["injectSteps"][0]["errorMessage"]["userMessage"], res_big_missing
 
-    p_big_nonexistent = {"conversationId": conv_big, "transcriptPath": str(tmp / "does_not_exist.jsonl"), "hookEventName": "PreInvocation", "lastUserInput": "检查数据"}
-    res_big_unreadable = compact_gate.evaluate_compact_gate(p_big_nonexistent, state_dir=state_dir, now_epoch=base_epoch + 12)
+    p_big_nonexistent = {**p_big_missing_path, "transcriptPath": str(tmp / "does_not_exist.jsonl")}
+    res_big_unreadable = compact_gate.evaluate_compact_gate(p_big_nonexistent, state_dir=state_dir, now_epoch=base_epoch + 16)
     assert res_big_unreadable.get("terminationBehavior") == "terminate" and "Still paused" in res_big_unreadable["injectSteps"][0]["errorMessage"]["userMessage"], res_big_unreadable
 
     # Explicit user continuation ("继续") still unlocks even if transcript is unreadable
     p_big_user_override = {**p_big_nonexistent, "lastUserInput": "继续"}
-    assert compact_gate.evaluate_compact_gate(p_big_user_override, state_dir=state_dir, now_epoch=base_epoch + 15) == {}
+    assert compact_gate.evaluate_compact_gate(p_big_user_override, state_dir=state_dir, now_epoch=base_epoch + 17) == {}
 
     # 12) Missing or unreadable transcriptPath MUST NOT consume pending completion notification!
     conv_nop = "conv-gate-no-path"
@@ -655,15 +665,22 @@ def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
 
     # Omitted lastUserInput -> MUST NOT falsely trigger user_changed_prompt!
     p_inp_omitted = {"conversationId": conv_inp, "transcriptPath": str(tr_inp), "hookEventName": "PreInvocation"}
-    assert compact_gate.evaluate_compact_gate(p_inp_omitted, state_dir=state_dir, now_epoch=base_epoch + 2).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate(p_inp_omitted, state_dir=state_dir, now_epoch=base_epoch + 6).get("terminationBehavior") == "terminate"
     # None or empty string replacing non-empty prompt -> MUST NOT release!
-    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": None}, state_dir=state_dir, now_epoch=base_epoch + 3).get("terminationBehavior") == "terminate"
-    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": ""}, state_dir=state_dir, now_epoch=base_epoch + 4).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": None}, state_dir=state_dir, now_epoch=base_epoch + 12).get("terminationBehavior") == "terminate"
+
+    # Start a fresh latch so the next two blocks can exercise input handling under the cap.
+    conv_inp_second = "conv-gate-input-edge-second"
+    compact_gate._record_compact_gate_completion(state_dir, runs=[], conversation_id=conv_inp_second, now_epoch=base_epoch - 1)
+    p_inp_arm = {**p_inp_arm, "conversationId": conv_inp_second}
+    assert compact_gate.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch)["terminationBehavior"] == "terminate"
+    p_inp_omitted = {**p_inp_omitted, "conversationId": conv_inp_second}
+    assert compact_gate.evaluate_compact_gate({**p_inp_omitted, "lastUserInput": ""}, state_dir=state_dir, now_epoch=base_epoch + 6).get("terminationBehavior") == "terminate"
     # Pure background wakeup with same text & same ID -> MUST stay paused!
-    assert compact_gate.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch + 5).get("terminationBehavior") == "terminate"
+    assert compact_gate.evaluate_compact_gate(p_inp_arm, state_dir=state_dir, now_epoch=base_epoch + 12).get("terminationBehavior") == "terminate"
     # Same-text new message ("继续" -> "继续") distinguished by host userMessageId/lastUserInputId -> releases!
     p_inp_same_text_new_id = {**p_inp_arm, "lastUserInputId": "msg-2"}
-    assert compact_gate.evaluate_compact_gate(p_inp_same_text_new_id, state_dir=state_dir, now_epoch=base_epoch + 6) == {}
+    assert compact_gate.evaluate_compact_gate(p_inp_same_text_new_id, state_dir=state_dir, now_epoch=base_epoch + 13) == {}
 
     # Same-text new message ("继续" -> "继续") WITHOUT host ID, distinguished by transcript USER_INPUT -> releases!
     tr_inp.write_text(
@@ -773,6 +790,7 @@ def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
     )
     st_m_inflight = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_inflight["paused_last_user_input_id"] == "msg-10" and st_m_inflight["paused_planner_step"] == 90, st_m_inflight
+    assert st_m_inflight["paused_block_count"] == 1 and st_m_inflight["paused_last_block_epoch"] == base_epoch
 
     compact_gate._record_compact_gate_completion(
         state_dir,
@@ -782,6 +800,7 @@ def test_compact_gate_pre_invocation(tmp: pathlib.Path) -> None:
     )
     st_m_comp = json.loads(compact_gate._compact_gate_marker_path(state_dir, conv_multi).read_text(encoding="utf-8"))
     assert st_m_comp["paused_last_user_input_id"] == "msg-10" and st_m_comp["paused_planner_step"] == 90, st_m_comp
+    assert st_m_comp["paused_block_count"] == 1 and st_m_comp["paused_last_block_epoch"] == base_epoch
 
     # User sends identical text "继续" with new message ID BEFORE transcript flushes USER_INPUT -> must release!
     p_multi_user_same_text = {**p_multi_arm, "lastUserInputId": "msg-11"}
@@ -832,10 +851,11 @@ def test_compact_gate_transition() -> None:
     assert next_marker["paused_planner_step"] == 5 and not next_marker["pending"]
     assert marker == original
 
-    unchanged, response, mutated, reason = compact_gate._decide_compact_gate_transition(
-        next_marker, {}, compact_gate._empty_compact_gate_transcript(), 1001, 180, 200000
+    still_paused, response, mutated, reason = compact_gate._decide_compact_gate_transition(
+        next_marker, {}, compact_gate._empty_compact_gate_transcript(), 1006, 180, 200000
     )
-    assert unchanged == next_marker and not mutated and reason == "paused_latch"
+    assert mutated and reason == "paused_latch"
+    assert still_paused == {**next_marker, "paused_block_count": 2, "paused_last_block_epoch": 1006}
     assert response["terminationBehavior"] == "terminate"
 
     released, response, mutated, reason = compact_gate._decide_compact_gate_transition(
@@ -843,7 +863,77 @@ def test_compact_gate_transition() -> None:
     )
     assert mutated and response == {} and reason == "observed_user_action"
     assert released["paused_planner_step"] is None and released["user_released_planner_step"] == 5
+    assert released["paused_block_count"] == 0 and released["paused_last_block_epoch"] is None
     assert next_marker["paused_planner_step"] == 5
+
+
+def test_compact_gate_default_and_breaker(tmp: pathlib.Path) -> None:
+    hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    assert hooks["codex-subagent-compact-gate"]["enabled"] is False
+    state_dir = tmp / "breaker-state"
+    transcript = tmp / "breaker-transcript.jsonl"
+    transcript.write_text(json.dumps({
+        "type": "PLANNER_RESPONSE", "step_index": 5,
+        "created_at": "1970-01-01T00:11:40Z", "input_tokens": 200000,
+    }) + "\n", encoding="utf-8")
+    test_env = {
+        "CODEX_SUBAGENT_COMPACT_GATE_SECONDS": "180",
+        "CODEX_SUBAGENT_COMPACT_GATE_TOKENS": "200000",
+        "CODEX_SUBAGENT_COMPACT_GATE_DEBUG": "off",
+    }
+    gate_var = "CODEX_SUBAGENT_COMPACT_GATE"
+    with mock.patch.dict(os.environ, test_env):
+        for conv_id, slow_retries, breaker_time in (
+            ("rapid-retry", (), 1000.65),
+            ("spaced-retries", (1006, 1012), 1018),
+        ):
+            payload = {
+                "conversationId": conv_id, "transcriptPath": str(transcript),
+                "lastUserInput": "continue", "lastUserInputId": "message-1",
+            }
+            runs = [{"run_id": "run-breaker", "agent_name": "worker"}]
+            compact_gate._record_compact_gate_completion(state_dir, runs=runs, conversation_id=conv_id, now_epoch=999)
+            marker_path = compact_gate._compact_gate_marker_path(state_dir, conv_id)
+            before = marker_path.read_bytes()
+
+            def evaluate(now_epoch):
+                return compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=now_epoch)
+
+            os.environ.pop(gate_var, None)
+            assert evaluate(1000) == {}
+            for disabled in ("", "  ", "off", "unexpected"):
+                os.environ[gate_var] = disabled
+                assert evaluate(1000) == {}
+            assert marker_path.read_bytes() == before
+            for enabled in ("1", "true", "on", "yes", "enabled", "enable"):
+                os.environ[gate_var] = enabled
+                assert compact_gate._parse_compact_gate_config()[0] is True
+            os.environ[gate_var] = "on"
+            assert evaluate(1000)["terminationBehavior"] == "terminate"
+            for block_count, retry_time in enumerate(slow_retries, start=2):
+                assert evaluate(retry_time)["terminationBehavior"] == "terminate"
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                assert marker["paused_block_count"] == block_count
+                assert marker["paused_last_block_epoch"] == retry_time
+
+            assert evaluate(breaker_time) == {}
+            released = json.loads(marker_path.read_text(encoding="utf-8"))
+            assert released["user_released_planner_step"] == 5
+            assert released["pending"] is False
+            assert released["paused_runs"] == [] and released["paused_block_count"] == 0
+            for key in ("paused_planner_step", "paused_last_user_input", "paused_last_user_input_id",
+                        "paused_last_block_epoch", "last_gated_planner_step"):
+                assert released[key] is None
+            log = state_dir / "hook_state" / "compact_gate_diag.jsonl"
+            last_entry = json.loads(log.read_text(encoding="ascii").splitlines()[-1])
+            assert last_entry["conv_key"] == conv_id
+            assert last_entry["outcome"] == "breaker_release"
+            assert last_entry["reason"] == "spin_loop_breaker"
+
+            compact_gate._record_compact_gate_completion(
+                state_dir, runs=runs, conversation_id=conv_id, now_epoch=breaker_time + 1
+            )
+            assert evaluate(breaker_time + 2) == {}
 
 
 def test_compact_gate_isolation_and_diagnostics(tmp: pathlib.Path) -> None:
@@ -856,8 +946,8 @@ def test_compact_gate_isolation_and_diagnostics(tmp: pathlib.Path) -> None:
         "CODEX_SUBAGENT_COMPACT_GATE_DEBUG": "off",
     }
 
-    def evaluate(payload):
-        return compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=1000)
+    def evaluate(payload, now_epoch=1000):
+        return compact_gate.evaluate_compact_gate(payload, state_dir=state_dir, now_epoch=now_epoch)
 
     def entries():
         return [json.loads(line) for line in log.read_text(encoding="ascii").splitlines()]
@@ -904,7 +994,7 @@ def test_compact_gate_isolation_and_diagnostics(tmp: pathlib.Path) -> None:
         assert all(entry["outcome"] == "gate_pause" for entry in entries())
         assert len(entries()) == 2
         assert (log.parent / "compact_gate_conversation-a.lock").is_file()
-        assert evaluate(payload_b)["terminationBehavior"] == "terminate"
+        assert evaluate(payload_b, now_epoch=1006)["terminationBehavior"] == "terminate"
         assert entries()[-1]["outcome"] == "still_paused"
 
         with compact_gate._hook_state_lock(state_dir, payload_a["conversationId"]):
@@ -2249,6 +2339,7 @@ def main() -> int:
         test_batch_unified_return(tmp)
         test_compact_gate_pre_invocation(tmp)
         test_compact_gate_transition()
+        test_compact_gate_default_and_breaker(tmp)
         test_compact_gate_isolation_and_diagnostics(tmp)
         test_adopt_external_thread(tmp)
         test_hardening_batch_budget_and_gc(tmp)

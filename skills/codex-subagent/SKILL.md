@@ -75,7 +75,7 @@ $prompt | python $py spawn --name <alias> --role "Image Generator" --cwd "<outpu
 - Pass `--timeout <seconds>` (default `1800` / 30 min, configurable via `CODEX_SUBAGENT_DEFAULT_TIMEOUT`, `0` = unlimited) for extra-long tasks.
 
 ### Run multiple subagents in parallel with unified barrier return (`batch`)
-When dispatching 2 or more independent heavy Codex jobs, use `batch` so all workers run concurrently under one background command and wake Antigravity **once** when all finish (zero fragmented intermediate wakeups and a single deduplicated compact-gate check):
+When dispatching 2 or more independent heavy Codex jobs, use `batch` so all workers run concurrently under one background command and wake Antigravity **once** when all finish. If enabled, the compact gate checks that wakeup once.
 ```powershell
 $spec = @'
 {
@@ -178,15 +178,16 @@ GC stores journals in `runs/archive/` and logs in `logs/_archive/`. You can run 
 
 ## 3. Built-In Lifecycle Hooks (`hooks.json`)
 
-### A. Single-Layer `PreInvocation` Compact Gate (Default: `>180s` & `>=200k` tokens)
-To protect the main Antigravity model from paying an expensive 200k+ cold prefix read after a long Codex run:
+### A. Single-Layer `PreInvocation` Compact Gate (Disabled by Default)
+
+Antigravity retries unconsumed background-task wakeups after `PreInvocation` returns `terminate`. The hook ships with `enabled: false` in `hooks.json` and `CODEX_SUBAGENT_COMPACT_GATE` defaults to `off`. To opt in, set both the hook's `enabled` flag to `true` and `CODEX_SUBAGENT_COMPACT_GATE=on`.
 - `codex_agent.py` records a lightweight per-conversation completion marker right as `spawn` / `send` / `fork` / `review` / `batch` finishes (batch children suppress markers so only the unified parent writes one).
 - On the immediately following `PreInvocation`, `codex_agent.py hook pre-invocation` reads the marker (one-shot consumption) and inspects `transcript.jsonl`:
   - Wait `<= 180s` **or** context `< 200k` → allows immediately (`{}`).
   - Wait `> 180s` **and** context `>= 200k` → pauses with `terminationBehavior: "terminate"` and an actionable notice **before** the main model issues an API call, letting the user switch to Flash → `/compact` → switch back → reply `"继续"`, or reply `"继续"` directly without compacting.
-  - **Multi-subagent deduplication**: if multiple parallel subagents finish before the user responds, subsequent wakeups for the same `PLANNER_RESPONSE` step are silently paused without emitting duplicate warning banners.
+  - Subsequent wakeups on the same planner step reuse the pause. A circuit breaker releases it if a retry arrives within five seconds of the previous block or after three consecutive blocks.
 - Environment variable overrides:
-  - `CODEX_SUBAGENT_COMPACT_GATE`: `on` (default) | `off`
+  - `CODEX_SUBAGENT_COMPACT_GATE`: `off` (default) | `on`
   - `CODEX_SUBAGENT_COMPACT_GATE_SECONDS`: `180` (default)
   - `CODEX_SUBAGENT_COMPACT_GATE_TOKENS`: `200000` (default)
 

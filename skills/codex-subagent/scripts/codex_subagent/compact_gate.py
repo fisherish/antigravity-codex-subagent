@@ -20,6 +20,8 @@ else:
 from .settings import (
     DEFAULT_COMPACT_GATE_INFLIGHT_TTL_SECONDS,
     DEFAULT_COMPACT_GATE_MARKER_TTL_SECONDS,
+    DEFAULT_COMPACT_GATE_MAX_CONSECUTIVE_BLOCKS,
+    DEFAULT_COMPACT_GATE_RAPID_RETRY_SECONDS,
     DEFAULT_COMPACT_GATE_SECONDS,
     DEFAULT_COMPACT_GATE_TOKENS,
 )
@@ -33,8 +35,8 @@ from .storage import (
 
 
 def _parse_compact_gate_config() -> tuple[bool, float, int]:
-    raw_en = (os.environ.get("CODEX_SUBAGENT_COMPACT_GATE") or "on").strip().lower()
-    enabled = raw_en not in ("0", "false", "off", "no", "disabled", "disable")
+    raw_en = (os.environ.get("CODEX_SUBAGENT_COMPACT_GATE") or "off").strip().lower()
+    enabled = raw_en in ("1", "true", "on", "yes", "enabled", "enable")
 
     secs = DEFAULT_COMPACT_GATE_SECONDS
     raw_s = os.environ.get("CODEX_SUBAGENT_COMPACT_GATE_SECONDS")
@@ -159,6 +161,8 @@ def _record_compact_gate_inflight(
         marker.setdefault("paused_planner_step", None)
         marker.setdefault("paused_last_user_input", None)
         marker.setdefault("paused_last_user_input_id", None)
+        marker.setdefault("paused_block_count", 0)
+        marker.setdefault("paused_last_block_epoch", None)
         marker.setdefault("paused_runs", [])
         marker.setdefault("user_released_planner_step", None)
         atomic_write_json(marker_path, marker)
@@ -206,6 +210,8 @@ def _record_compact_gate_completion(
         marker.setdefault("paused_planner_step", paused_step)
         marker.setdefault("paused_last_user_input", None)
         marker.setdefault("paused_last_user_input_id", None)
+        marker.setdefault("paused_block_count", 0)
+        marker.setdefault("paused_last_block_epoch", None)
         marker["paused_runs"] = paused_runs
         marker.setdefault("user_released_planner_step", None)
         atomic_write_json(marker_path, marker)
@@ -404,10 +410,7 @@ def _decide_compact_gate_transition(
             and not (str(paused_last_input) != "" and cur_last_input == "")
         )
 
-    # Evaluate active pause latch using explicit 3-way evidence classification:
-    #   1) observed_user_action -> release latch and allow immediately
-    #   2) confirmed planner_step advanced -> release old latch and evaluate new step normally
-    #   3) still on paused_step OR insufficient_evidence -> keep pause active and block wakeup
+    # Honor user action and planner advance before applying the retry limits.
     if has_paused_latch:
         observed_user_action = (
             tr_status == "observed_user_action"
@@ -421,22 +424,35 @@ def _decide_compact_gate_transition(
             and tr_info["planner_step"] is not None
             and tr_info["planner_step"] != paused_step
         )
-        if observed_user_action or confirmed_planner_advanced:
+        block_count = int(marker.get("paused_block_count") or 0)
+        last_block_epoch = marker.get("paused_last_block_epoch")
+        breaker_release = not (observed_user_action or confirmed_planner_advanced) and (
+            block_count >= DEFAULT_COMPACT_GATE_MAX_CONSECUTIVE_BLOCKS
+            or (
+                last_block_epoch is not None
+                and 0.0 <= ts_now - float(last_block_epoch) <= DEFAULT_COMPACT_GATE_RAPID_RETRY_SECONDS
+            )
+        )
+        if observed_user_action or confirmed_planner_advanced or breaker_release:
             marker["paused_planner_step"] = None
             marker["paused_last_user_input"] = None
             marker["paused_last_user_input_id"] = None
             marker["paused_runs"] = []
-            if observed_user_action:
+            marker["paused_block_count"] = 0
+            marker["paused_last_block_epoch"] = None
+            if observed_user_action or breaker_release:
                 marker["pending"] = False
                 marker["last_gated_planner_step"] = None
                 marker["user_released_planner_step"] = paused_step
-                return finish({}, "observed_user_action")
+                return finish({}, "spin_loop_breaker" if breaker_release else "observed_user_action")
             marker["user_released_planner_step"] = None
         else:
             # Only consume `pending` when we positively confirmed we are still on paused_step;
             # on insufficient_evidence, keep `pending` intact as well as the pause latch.
             if tr_status == "planner_found" and has_pending:
                 marker["pending"] = False
+            marker["paused_block_count"] = block_count + 1
+            marker["paused_last_block_epoch"] = ts_now
             return finish(_build_still_paused_response(runs), "paused_latch")
 
     if not pending_fresh and not has_inflight:
@@ -480,6 +496,8 @@ def _decide_compact_gate_transition(
         marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
         marker["paused_last_user_input_id"] = cur_last_input_id
         marker["paused_runs"] = runs[-8:]
+        marker["paused_block_count"] = 1
+        marker["paused_last_block_epoch"] = ts_now
         return finish(_build_still_paused_response(runs), "paused_latch")
 
     if elapsed_s > threshold_seconds and context_tokens >= threshold_tokens:
@@ -490,6 +508,8 @@ def _decide_compact_gate_transition(
         marker["paused_last_user_input"] = cur_last_input if has_cur_last_input else None
         marker["paused_last_user_input_id"] = cur_last_input_id
         marker["paused_runs"] = runs[-8:]
+        marker["paused_block_count"] = 1
+        marker["paused_last_block_epoch"] = ts_now
 
         mins = elapsed_s / 60.0
         ctx_k = context_tokens / 1000.0
@@ -609,7 +629,9 @@ def evaluate_compact_gate(
             )
             if mutated:
                 atomic_write_json(marker_path, next_marker)
-            if response:
+            if reason == "spin_loop_breaker":
+                outcome = "breaker_release"
+            elif response:
                 outcome = "gate_pause" if reason == "threshold_exceeded" else "still_paused"
             return response
     except _HookStateLockBusy as exc:

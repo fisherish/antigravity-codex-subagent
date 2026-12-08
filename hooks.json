@@ -10,7 +10,7 @@
     ]
   },
   "codex-subagent-compact-gate": {
-    "enabled": true,
+    "enabled": false,
     "PreInvocation": [
       {
         "type": "command",

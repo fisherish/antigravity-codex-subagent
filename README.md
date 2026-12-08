@@ -13,7 +13,7 @@
 - **Turn-Based Multi-Round Sessions (`spawn` / `send` / `fork` / `adopt`)**: Start named subagents, continue conversations with exact session continuity, fork an idle session into an isolated Git worktree, or adopt an existing local Codex Desktop/CLI thread (`codex://threads/<uuid>`) via safe `fork` (default) or in-place `resume`.
 - **Parallel Multi-Subagent Unified Return (`batch`)**: Launch multiple independent Codex subagents concurrently under a single background command (`codex_agent.py batch --spec -`) and wake Antigravity **once** after all workers finish — cutting wall time and eliminating fragmented intermediate wakeups.
 - **Opportunistic Async Parallel Overlap**: Encourages Antigravity to background heavy Codex runs (`WaitMsBeforeAsync: 500`) and advance already-planned independent work (keeping the main conversation's prefix cache naturally warm) while strictly forbidding invented busywork or polling.
-- **Single-Layer `PreInvocation` Compact Gate (`180s + 200k`)**: Automatically pauses right before the main model wakes up on a Codex return when wait time exceeds **180s** AND context is **>= 200k tokens** (deduplicated across parallel workers), letting you compact cheaply (e.g., switch to Flash → `/compact` → switch back) or continue immediately with zero wasted cold-read tokens.
+- **Single-Layer `PreInvocation` Compact Gate (disabled by default)**. Antigravity retries unconsumed background-task wakeups when a `PreInvocation` hook returns `terminate`. To opt in, set the hook's `enabled` flag to `true` in `hooks.json` and set `CODEX_SUBAGENT_COMPACT_GATE=on`. The gate pauses when wait time exceeds **180s** and context reaches **200k tokens**. A built-in circuit breaker releases the pause on a retry within five seconds or when the next retry follows three consecutive blocks for the same planner step.
 - **Strict Structured Contracts & Process Safety**: Enforces `--output-schema` JSON reports (`done | needs_guidance | blocked` for tasks; `approve | request_changes | needs_discussion` + structured `findings` for reviews), with per-session locks, Windows Job Object (`KILL_ON_JOB_CLOSE`) cleanup, dual-PID orphan protection, and crash reconciliation.
 - **Low-Turn Orchestration (`--oneshot` & `--with-diff`)**:
   - `--oneshot`: Auto-archives non-worktree runs on valid `status=="done"` (saving a separate `close` turn).
@@ -67,7 +67,7 @@ All configuration is done via environment variables so your plugin Git working t
 | `CODEX_BIN` | Auto-detected | Explicit path to `codex` / `codex.exe` |
 | `CODEX_SUBAGENT_AUTO_UPDATE` | `off` (manual) | `SessionStart` Git sync mode: `off` (default manual update via `update`), `auto` (silent `--ff-only` when clean), or `check` (notify only) |
 | `CODEX_SUBAGENT_UPDATE_COOLDOWN_HOURS` | `12` | Minimum hours between automatic `SessionStart` checks when auto-update is enabled |
-| `CODEX_SUBAGENT_COMPACT_GATE` | `on` | Single-layer `PreInvocation` compact gate on Codex return: `on` or `off` |
+| `CODEX_SUBAGENT_COMPACT_GATE` | `off` | Set to `on` after enabling the compact-gate hook in `hooks.json` |
 | `CODEX_SUBAGENT_COMPACT_GATE_SECONDS` | `180` | Minimum wait duration (seconds) before the compact gate can trigger |
 | `CODEX_SUBAGENT_COMPACT_GATE_TOKENS` | `200000` | Minimum context token count before the compact gate can trigger |
 | `CODEX_SUBAGENT_COMPACT_GATE_DEBUG` | `off` | Set `1`/`true`/`on` to also record normal `allow` events in the bounded diagnostic log (`hook_state/compact_gate_diag.jsonl`; records sanitized conversation key and timing/scan metadata only — no prompts or transcript content) |
@@ -117,7 +117,7 @@ This plugin invokes your **official local `codex` CLI binary** on demand under s
 
 - **Antigravity 主控 + Codex 干重活（Hub-and-Spoke）**：支持多轮对话（`spawn` / `send` / `fork`）、独立 Git Worktree 隔离修改与内联 Diff 审计（`--with-diff`）、一次性任务自动归档（`--oneshot`）、只读标准/对抗式 Code Review，以及调用 Codex 原生 `image_gen` 生图并在对话中直接内嵌展示。
 - **异步并行 + 多子代理统一回传（`batch`）**：派发 Codex 重活时若有现成独立步骤可顺手推进（`WaitMsBeforeAsync: 500`，严禁伪工作/轮询）；派发多个独立子代理时用 `codex_agent.py batch --spec -` 并发跑完后**一次性统一唤醒**，避免碎片化打断和重复掉缓存。
-- **单层 `PreInvocation` 缓存压缩门禁（默认 `>180s` 且 `≥200k`）**：仅在 Codex 回传即将唤醒主模型的一层触发（多子代理并发自动去重，不重复弹窗）；若等待超过 3 分钟且上下文达到 200k，在主模型冷读前硬刹车提醒（可切 Flash `/compact` 后切回继续，或直接回复继续），支持通过 `CODEX_SUBAGENT_COMPACT_GATE*` 环境变量随时调整或关闭。
+- **单层 `PreInvocation` 缓存压缩门禁（默认关闭）**。门禁返回 `terminate` 时，Antigravity 会重试尚未消费的后台任务唤醒。手动启用须同时在 `hooks.json` 中将该钩子的 `enabled` 改为 `true` 并设置 `CODEX_SUBAGENT_COMPACT_GATE=on`。启用后，等待超过 180 秒且上下文达到 200k token 时会暂停。同一规划步骤在五秒内重试，或连续阻止三次后再次唤醒时，内置熔断器会解除暂停。
 - **内置“上传下达、说人话”规则**：要求 Antigravity 消化并转译子代理的 JSON 报告，不再原样复读机器腔。
 - **安全的 Git 更新模块（默认手动更新，可选自动同步）**：默认采用**手动更新**（随时运行 `python $py update` 安全 `git pull --ff-only`，工作区有改动绝不覆盖）；如需开启 `SessionStart` 自动同步，设置环境变量 `CODEX_SUBAGENT_AUTO_UPDATE=auto` 即可。
 
